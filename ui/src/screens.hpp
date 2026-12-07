@@ -387,5 +387,6 @@ Section build_screen_diagnostics();
 Section build_screen_donate();
 Section build_screen_about();
 Section build_screen_audio();
+Section build_screen_stadiacast();
 
 } // namespace ghostcontrol

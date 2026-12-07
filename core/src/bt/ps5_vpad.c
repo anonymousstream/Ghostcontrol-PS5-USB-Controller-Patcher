@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -19,6 +20,46 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+/* ---- synchronization --------------------------------------------------------
+ *
+ * Two independent modules call this API on the same global slot table:
+ *   - gc_service_inject.c, guarded by its own file-static dispatch_mu;
+ *   - gc_stadiacast_pad.c, guarded by gcs_sc_lock, a separate mutex.
+ * Two different mutexes do not serialize against each other, so g_slot[] would
+ * be read and written concurrently with no common lock. The lock therefore
+ * lives here, inside ps5_vpad.c, so every caller serializes on it.
+ *
+ * Recursive: public entry points re-enter one another on the same thread
+ * (vpad_update -> vpad_live, vpad_shutdown -> vpad_shutdown_checked ->
+ * vpad_remove / vpad_release_blocker, and main_user -> vpad_choose_user), and
+ * a caller may already hold an outer lock on the same thread. If init fails,
+ * lock/unlock degrade to no-ops rather than crashing (no PTHREAD_MUTEX_INITIALIZER,
+ * which cannot be recursive). */
+static pthread_once_t s_vpad_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t s_vpad_mu;
+static int s_vpad_mu_ready;
+
+static void s_vpad_mu_init(void)
+{
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) != 0) return;
+    if (pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) == 0 &&
+        pthread_mutex_init(&s_vpad_mu, &attr) == 0)
+        s_vpad_mu_ready = 1;
+    pthread_mutexattr_destroy(&attr);
+}
+
+static void s_vpad_lock(void)
+{
+    pthread_once(&s_vpad_once, s_vpad_mu_init);
+    if (s_vpad_mu_ready) pthread_mutex_lock(&s_vpad_mu);
+}
+
+static void s_vpad_unlock(void)
+{
+    if (s_vpad_mu_ready) pthread_mutex_unlock(&s_vpad_mu);
+}
 
 /* ---- ScePadData ------------------------------------------------------------
  *
@@ -372,19 +413,26 @@ static int elevate(void)
 
 int vpad_creds_restore(void)
 {
-    if (!g_have_orig || !g_raised) return 1;
+    s_vpad_lock();
+    if (!g_have_orig || !g_raised) { s_vpad_unlock(); return 1; }
     if (!set_creds(g_orig_authid, g_orig_caps)) {
         log_line("vpad: could not put the original credentials back");
-        return 0;
+        s_vpad_unlock(); return 0;
     }
     g_raised = 0;
     log_line("vpad: original credentials restored");
+    s_vpad_unlock();
     return 1;
 }
 
 int vpad_creds_raise(void)
 {
-    return g_raised || elevate();
+    int raised;
+
+    s_vpad_lock();
+    raised = g_raised || elevate();
+    s_vpad_unlock();
+    return raised;
 }
 
 int vpad_init(void)
@@ -396,12 +444,13 @@ int vpad_init(void)
     int32_t r;
     size_t i;
 
+    s_vpad_lock();
     /* Route vpad diagnostics to a retrievable, rotating file; otherwise they
      * go to stderr, which the resident companion does not persist. */
     (void)log_open("/data/ghostcontrol-app-service/vpad.log");
 
 #if GC_VPAD_RAISE_CREDS
-    if (!elevate()) return 0;
+    if (!elevate()) { s_vpad_unlock(); return 0; }
 #else
     log_line("vpad: ordinary mode (no credential raise)");
 #endif
@@ -415,7 +464,7 @@ int vpad_init(void)
     if (lib) g_bind = (mbus_bind_fn)dlsym(lib, "sceMbusBindDeviceWithUserId");
     if (!g_bind) {
         log_line("vpad: libSceMbus not available, refusing to touch libScePad");
-        return 0;
+        s_vpad_unlock(); return 0;
     }
     /* scePadInit first. scePadSetProcessPrivilege before it answers
      * 0x80920005, "not initialised" (found on the first run on a console,
@@ -424,13 +473,14 @@ int vpad_init(void)
      * calls report their own errors. */
     if ((r = scePadInit()) != 0) {
         log_line("vpad: scePadInit failed: %#x", (unsigned)r);
-        return 0;
+        s_vpad_unlock(); return 0;
     }
     if ((r = scePadSetProcessPrivilege(1)) != 0)
         log_line("vpad: scePadSetProcessPrivilege answered %#x, carrying on", (unsigned)r);
     g_user = main_user();
     log_line("vpad: main user %#x", (unsigned)g_user);
     g_ready = 1;
+    s_vpad_unlock();
     return 1;
 }
 
@@ -438,11 +488,13 @@ int vpad_init(void)
 
 int vpad_add(int slot)
 {
-    if (!g_ready || slot < 0 || slot >= HOST_MAX_PADS) return 0;
-    if (g_slot[slot].st != VP_FREE && g_slot[slot].st != VP_FAILED) return 0;
+    s_vpad_lock();
+    if (!g_ready || slot < 0 || slot >= HOST_MAX_PADS) { s_vpad_unlock(); return 0; }
+    if (g_slot[slot].st != VP_FREE && g_slot[slot].st != VP_FAILED) { s_vpad_unlock(); return 0; }
     memset(&g_slot[slot], 0, sizeof g_slot[slot]);
     g_slot[slot].st = VP_QUEUED;
     g_slot[slot].handle = -1;
+    s_vpad_unlock();
     return 1;
 }
 
@@ -532,22 +584,31 @@ void vpad_poll(long now)
 {
     int i;
 
-    if (!g_ready) return;
+    s_vpad_lock();
+    if (!g_ready) { s_vpad_unlock(); return; }
     if (g_pending >= 0) {
         log_source_read();
         finish_identification(now);
+        s_vpad_unlock();
         return;
     }
     for (i = 0; i < HOST_MAX_PADS; i++)
         if (g_slot[i].st == VP_QUEUED) {
             start_identification(i);
+            s_vpad_unlock();
             return;
         }
+    s_vpad_unlock();
 }
 
 int vpad_live(int slot)
 {
-    return slot >= 0 && slot < HOST_MAX_PADS && g_slot[slot].st == VP_READY;
+    int live;
+
+    s_vpad_lock();
+    live = slot >= 0 && slot < HOST_MAX_PADS && g_slot[slot].st == VP_READY;
+    s_vpad_unlock();
+    return live;
 }
 
 void vpad_update(int slot, const pad_state *st)
@@ -556,7 +617,8 @@ void vpad_update(int slot, const pad_state *st)
     struct timespec ts;
     int i;
 
-    if (!vpad_live(slot)) return;
+    s_vpad_lock();
+    if (!vpad_live(slot)) { s_vpad_unlock(); return; }
     memset(&d, 0, sizeof d);
     d.buttons = st->buttons;
     d.lx = st->lx;
@@ -607,6 +669,7 @@ void vpad_update(int slot, const pad_state *st)
             g_slot[slot].reject_count = 0;
         }
     }
+    s_vpad_unlock();
 }
 
 /* Removes only what this instance created and identified. */
@@ -614,12 +677,13 @@ void vpad_remove(int slot)
 {
     vslot *v;
 
-    if (slot < 0 || slot >= HOST_MAX_PADS) return;
+    s_vpad_lock();
+    if (slot < 0 || slot >= HOST_MAX_PADS) { s_vpad_unlock(); return; }
     v = &g_slot[slot];
     switch (v->st) {
     case VP_READY:
         if (scePadVirtualDeviceDeleteDevice(v->handle) != 0) {
-            v->st = VP_DELETE_FAILED; return;
+            v->st = VP_DELETE_FAILED; s_vpad_unlock(); return;
         }
         log_line("slot %d: virtual DualSense removed", slot);
         memset(v, 0, sizeof *v);
@@ -637,9 +701,15 @@ void vpad_remove(int slot)
         memset(v, 0, sizeof *v);
         break;
     }
+    s_vpad_unlock();
 }
 
-void vpad_shutdown(void) { (void)vpad_shutdown_checked(); }
+void vpad_shutdown(void)
+{
+    s_vpad_lock();
+    (void)vpad_shutdown_checked();
+    s_vpad_unlock();
+}
 
 static int32_t g_phys_err;
 static int32_t g_phys_handle = -1;
@@ -649,7 +719,15 @@ static long g_phys_retry_at;
 static int32_t g_open_logged = 1;
 static long g_user_retry_at;
 
-int32_t vpad_physical_error(void) { return g_phys_err; }
+int32_t vpad_physical_error(void)
+{
+    int32_t err;
+
+    s_vpad_lock();
+    err = g_phys_err;
+    s_vpad_unlock();
+    return err;
+}
 
 /* The handle for the user's pad in this process. A payload has none until
  * it opens the pad, which is what any application does (the system's own
@@ -690,30 +768,39 @@ static int close_physical_checked(void)
     g_phys_ours = 0;
     return 0;
 }
-void vpad_close_physical(void) { (void)close_physical_checked(); }
+void vpad_close_physical(void)
+{
+    s_vpad_lock();
+    (void)close_physical_checked();
+    s_vpad_unlock();
+}
 
 const char *vpad_release_blocker(void)
 {
-    if (g_log_close_uncertain) return "vpad_log_close_uncertain";
-    if (g_phys_close_uncertain) return "vpad_physical_close_uncertain";
+    s_vpad_lock();
+    if (g_log_close_uncertain) { s_vpad_unlock(); return "vpad_log_close_uncertain"; }
+    if (g_phys_close_uncertain) { s_vpad_unlock(); return "vpad_physical_close_uncertain"; }
     for (int i = 0; i < HOST_MAX_PADS; ++i) {
-        if (g_slot[i].st == VP_PENDING) return "vpad_identification_pending";
-        if (g_slot[i].st == VP_UNCERTAIN) return "vpad_identity_uncertain";
-        if (g_slot[i].st == VP_DELETE_FAILED) return "vpad_delete_uncertain";
+        if (g_slot[i].st == VP_PENDING) { s_vpad_unlock(); return "vpad_identification_pending"; }
+        if (g_slot[i].st == VP_UNCERTAIN) { s_vpad_unlock(); return "vpad_identity_uncertain"; }
+        if (g_slot[i].st == VP_DELETE_FAILED) { s_vpad_unlock(); return "vpad_delete_uncertain"; }
     }
+    s_vpad_unlock();
     return NULL;
 }
 int vpad_shutdown_checked(void)
 {
-    if (vpad_release_blocker()) return -1;
+    s_vpad_lock();
+    if (vpad_release_blocker()) { s_vpad_unlock(); return -1; }
     for (int i = 0; i < HOST_MAX_PADS; ++i) {
         vpad_remove(i);
-        if (g_slot[i].st != VP_FREE) return -1;
+        if (g_slot[i].st != VP_FREE) { s_vpad_unlock(); return -1; }
     }
-    if (close_physical_checked() != 0) return -1;
+    if (close_physical_checked() != 0) { s_vpad_unlock(); return -1; }
     log_source_close();
-    if (g_log_fd >= 0 || g_log_close_uncertain) return -1;
+    if (g_log_fd >= 0 || g_log_close_uncertain) { s_vpad_unlock(); return -1; }
     g_ready = 0;
+    s_vpad_unlock();
     return 0;
 }
 
@@ -722,11 +809,12 @@ int vpad_read_physical(uint32_t *buttons)
     ScePadData d;
     int32_t h, r;
 
+    s_vpad_lock();
     /* Only reads the user's own pad, through the handle libScePad gives for
      * it: never opens, takes over or disconnects it. */
     if (!g_ready) {
         g_phys_err = (int32_t)0xFFFF0001;               /* not ready */
-        return 0;
+        s_vpad_unlock(); return 0;
     }
     if (g_user == -1) {                 /* nobody was signed in; look again now and then */
         if (now_ms() >= g_user_retry_at) {
@@ -735,31 +823,32 @@ int vpad_read_physical(uint32_t *buttons)
         }
         if (g_user == -1) {
             g_phys_err = (int32_t)0xFFFF0004;           /* nobody signed in */
-            return 0;
+            s_vpad_unlock(); return 0;
         }
     }
     h = physical_handle();
     if (h < 0) {
         g_phys_err = h;
-        return 0;
+        s_vpad_unlock(); return 0;
     }
     r = scePadReadState(h, &d);
     if (r != 0) {
         g_phys_err = r;
         (void)close_physical_checked(); /* failed close quarantines the owner */
-        return 0;
+        s_vpad_unlock(); return 0;
     }
     if (!d.connected) {
         g_phys_err = (int32_t)0xFFFF0002;               /* no pad connected */
-        return 0;
+        s_vpad_unlock(); return 0;
     }
     g_phys_err = 0;
     /* The system takes the pad's input while it has focus: that reads as the
      * 'intercepted' bit, and then the buttons are not ours to use. */
     if (d.buttons & 0x80000000u) {
         g_phys_err = (int32_t)0xFFFF0003;               /* intercepted */
-        return 0;
+        s_vpad_unlock(); return 0;
     }
     *buttons = d.buttons;
+    s_vpad_unlock();
     return 1;
 }

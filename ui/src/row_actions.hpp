@@ -23,6 +23,7 @@ inline const char *command_capability(std::string_view command)
         command == "CONTROLLER_OUTPUT_SET") return "controller_rules";
     if (command == "DEVICES") return "device_inventory";
     if (command == "REBIND" || command == "FORCE_VDA") return "usb_vda";
+    if (command.starts_with("STADIACAST_")) return "stadiacast";
     return nullptr;
 }
 inline bool row_capability_supported(const Row &row, const ServiceSnapshot::View &view)

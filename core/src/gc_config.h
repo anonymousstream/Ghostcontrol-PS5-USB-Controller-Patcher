@@ -67,6 +67,17 @@ typedef struct {
     /* Which product owns the Settings row the console exposes as
      * "Debug Settings": "auto", "ghostcontrol" or "onionhen". */
     char settings_entry_owner[16];
+    /* StadiaCast receiver. Independent of [ghostpad]; inject and this feature
+     * share the vpad pool safely (ps5_vpad.c owns an internal recursive lock). */
+    int stadiacast_enabled;
+    uint16_t stadiacast_http_port;      /* default 80  */
+    uint16_t stadiacast_https_port;     /* default 443 */
+    uint16_t stadiacast_ntp_port;       /* default 123 */
+    uint16_t stadiacast_udp_base_port;  /* default 40000; slot ports = base+2*slot(+1) */
+    unsigned stadiacast_max_controllers;/* 1..4 */
+    int stadiacast_assistant_map;       /* 0=touchpad, 1=mute, 2=none */
+    int stadiacast_rumble_enabled;
+    unsigned stadiacast_deadzone;       /* 0..120 */
 } GcRuntimeConfig;
 
 typedef struct GcConfigStore GcConfigStore;

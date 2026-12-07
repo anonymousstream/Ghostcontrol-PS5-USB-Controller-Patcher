@@ -406,6 +406,16 @@ void ToolboxUi::draw_workspace(DrawList &list, const Fonts &fonts,
         paragraph(list,fonts.regular,p.detail,96,590,28,920,muted,4);
         facts(list,fonts,p.facts,1170,415,600,3);
         break;
+    case TaskScene::stadiacast:
+        /* Same band as Ghosttooth API and Updates: figure + detail on the
+         * left, the documented defaults on the right, and the page's own
+         * tiles beneath them. No reading is invented where none exists. */
+        list.line(1090,390,1090,790,1,line);
+        paragraph(list,fonts.display,p.status,96,462,54,930,color,2);
+        paragraph(list,fonts.regular,p.detail,96,590,28,920,muted,3);
+        item_list(list,fonts,p.items,96,740,930,1);
+        facts(list,fonts,p.facts,1170,415,600,3);
+        break;
     case TaskScene::diagnostics: {
         eyebrow(list,fonts,"Live report",96,409);
         facts(list,fonts,p.facts,96,463,795,3);
@@ -453,7 +463,9 @@ void ToolboxUi::draw_directory(DrawList &list,const Fonts &fonts) const {
         "Start Ghosttooth API and manage controller input.",
         "Check for app updates and install a verified release.",
         "Inspect device details and service logs.",
-        "Check this build's audio support.","Support the project and what your donations fund.",
+        "Check this build's audio support.",
+        "Use a Stadia controller on this console over your local network.",
+        "Support the project and what your donations fund.",
         "Credits, licenses and build information."};
     const char *description = "";
     if(menu_index_ < sizeof(descriptions)/sizeof(descriptions[0]))

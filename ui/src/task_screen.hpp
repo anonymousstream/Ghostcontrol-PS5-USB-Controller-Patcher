@@ -15,7 +15,7 @@ namespace ghostcontrol {
 // as the internal, tested command/receipt catalog, never as screen geometry.
 enum class TaskScene {
     controllers, setup, bluetooth, profiles, lights, service, updates,
-    diagnostics, audio, donate, about
+    diagnostics, audio, stadiacast, donate, about
 };
 enum class TaskTone { quiet, good, busy, warning };
 struct TaskFact { std::string label; std::string value; };
@@ -67,6 +67,7 @@ TaskPage service_task(const Section &, const ServiceSnapshot::View &, const Task
 TaskPage updates_task(const Section &, const ServiceSnapshot::View &, const TaskRead &);
 TaskPage diagnostics_task(const Section &, const ServiceSnapshot::View &, const TaskRead &);
 TaskPage audio_task(const Section &, const ServiceSnapshot::View &, const TaskRead &);
+TaskPage stadiacast_task(const Section &, const ServiceSnapshot::View &, const TaskRead &);
 TaskPage donate_task(const Section &, const ServiceSnapshot::View &, const TaskRead &);
 TaskPage about_task(const Section &, const ServiceSnapshot::View &, const TaskRead &);
 TaskPage build_task_page(std::size_t page, const Section &, const ServiceSnapshot::View &, const TaskRead &);

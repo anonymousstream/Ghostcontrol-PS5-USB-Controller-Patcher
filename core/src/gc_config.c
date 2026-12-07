@@ -84,7 +84,18 @@ static const char k_default_runtime[] =
     "[xmb]\n"
     "enabled=true\n"
     "homeui_tile_owner=auto\n"
-    "settings_entry_owner=auto\n";
+    "settings_entry_owner=auto\n"
+    "\n"
+    "[stadiacast]\n"
+    "enabled=false\n"
+    "http_port=80\n"
+    "https_port=443\n"
+    "ntp_port=123\n"
+    "udp_base_port=40000\n"
+    "max_controllers=4\n"
+    "assistant_map=0\n"
+    "rumble_enabled=true\n"
+    "deadzone=10\n";
 
 static const char k_default_controllers[] =
     "# Ghostcontrol controller overrides. Built-in hardware support remains\n"
@@ -557,6 +568,15 @@ runtime_defaults(GcRuntimeConfig *runtime)
                    sizeof(runtime->homeui_tile_owner), "auto");
     (void)snprintf(runtime->settings_entry_owner,
                    sizeof(runtime->settings_entry_owner), "auto");
+    runtime->stadiacast_enabled = 0;
+    runtime->stadiacast_http_port = 80;
+    runtime->stadiacast_https_port = 443;
+    runtime->stadiacast_ntp_port = 123;
+    runtime->stadiacast_udp_base_port = 40000;
+    runtime->stadiacast_max_controllers = 4;
+    runtime->stadiacast_assistant_map = 0;
+    runtime->stadiacast_rumble_enabled = 1;
+    runtime->stadiacast_deadzone = 10;
 }
 
 static int
@@ -715,6 +735,46 @@ runtime_entry(void *context, const char *section, const char *key,
         (void)snprintf(field, sizeof(runtime->homeui_tile_owner), "%s",
                        value);
         return 0;
+    } else if (strcasecmp(section, "stadiacast") == 0) {
+        unsigned parsed;
+        if (strcasecmp(key, "enabled") == 0)
+            return parse_bool(value, &runtime->stadiacast_enabled);
+        if (strcasecmp(key, "rumble_enabled") == 0)
+            return parse_bool(value, &runtime->stadiacast_rumble_enabled);
+        if (strcasecmp(key, "http_port") == 0 &&
+            parse_unsigned(value, 1, 65535, &parsed) == 0) {
+            runtime->stadiacast_http_port = (uint16_t)parsed;
+            return 0;
+        }
+        if (strcasecmp(key, "https_port") == 0 &&
+            parse_unsigned(value, 1, 65535, &parsed) == 0) {
+            runtime->stadiacast_https_port = (uint16_t)parsed;
+            return 0;
+        }
+        if (strcasecmp(key, "ntp_port") == 0 &&
+            parse_unsigned(value, 1, 65535, &parsed) == 0) {
+            runtime->stadiacast_ntp_port = (uint16_t)parsed;
+            return 0;
+        }
+        /* Highest slot needs base+2*slot+1 <= 65535, so base <= 65528. */
+        if (strcasecmp(key, "udp_base_port") == 0 &&
+            parse_unsigned(value, 1024, 65528, &parsed) == 0) {
+            runtime->stadiacast_udp_base_port = (uint16_t)parsed;
+            return 0;
+        }
+        if (strcasecmp(key, "max_controllers") == 0)
+            return parse_unsigned(value, 1, 4,
+                                  &runtime->stadiacast_max_controllers);
+        if (strcasecmp(key, "assistant_map") == 0 &&
+            parse_unsigned(value, 0, 2, &parsed) == 0) {
+            runtime->stadiacast_assistant_map = (int)parsed;
+            return 0;
+        }
+        if (strcasecmp(key, "deadzone") == 0)
+            return parse_unsigned(value, 0, 120,
+                                  &runtime->stadiacast_deadzone);
+        /* No terminal goto: like [ghostpad], an unmatched key falls through to
+         * the shared "unknown config key" error below. */
     }
 
     set_error(error, error_size, "unknown config key [%s] %s", section, key);
@@ -1213,7 +1273,21 @@ serialize_runtime(const GcRuntimeConfig *runtime, char *output,
          runtime->input_stale_release_ms < 50) ||
         runtime->input_stale_release_ms > 5000 ||
         (strcasecmp(runtime->active_profile, "auto") != 0 &&
-         !valid_profile_id(runtime->active_profile)))
+         !valid_profile_id(runtime->active_profile)) ||
+        (runtime->stadiacast_enabled != 0 && runtime->stadiacast_enabled != 1) ||
+        (runtime->stadiacast_rumble_enabled != 0 &&
+         runtime->stadiacast_rumble_enabled != 1) ||
+        runtime->stadiacast_http_port < 1 || runtime->stadiacast_https_port < 1 ||
+        runtime->stadiacast_ntp_port < 1 || runtime->stadiacast_udp_base_port < 1024 ||
+        runtime->stadiacast_udp_base_port > 65528 ||
+        runtime->stadiacast_max_controllers < 1 ||
+        runtime->stadiacast_max_controllers > 4 ||
+        runtime->stadiacast_assistant_map < 0 ||
+        runtime->stadiacast_assistant_map > 2 ||
+        runtime->stadiacast_deadzone > 120 ||
+        runtime->stadiacast_http_port == runtime->stadiacast_https_port ||
+        runtime->stadiacast_http_port == runtime->stadiacast_ntp_port ||
+        runtime->stadiacast_https_port == runtime->stadiacast_ntp_port)
         return -1;
     int written = snprintf(
         output, output_size,
@@ -1250,7 +1324,17 @@ serialize_runtime(const GcRuntimeConfig *runtime, char *output,
         "[xmb]\n"
         "enabled=%s\n"
         "homeui_tile_owner=%s\n"
-        "settings_entry_owner=%s\n",
+        "settings_entry_owner=%s\n\n"
+        "[stadiacast]\n"
+        "enabled=%s\n"
+        "http_port=%u\n"
+        "https_port=%u\n"
+        "ntp_port=%u\n"
+        "udp_base_port=%u\n"
+        "max_controllers=%u\n"
+        "assistant_map=%d\n"
+        "rumble_enabled=%s\n"
+        "deadzone=%u\n",
         runtime->autostart ? "true" : "false",
         runtime->run_in_background ? "true" : "false",
         runtime->daemon_mode ? "true" : "false",
@@ -1271,7 +1355,16 @@ serialize_runtime(const GcRuntimeConfig *runtime, char *output,
         runtime->xmb_enabled ? "true" : "false",
         runtime->homeui_tile_owner[0] ? runtime->homeui_tile_owner : "auto",
         runtime->settings_entry_owner[0] ? runtime->settings_entry_owner
-                                        : "auto");
+                                        : "auto",
+        runtime->stadiacast_enabled ? "true" : "false",
+        (unsigned)runtime->stadiacast_http_port,
+        (unsigned)runtime->stadiacast_https_port,
+        (unsigned)runtime->stadiacast_ntp_port,
+        (unsigned)runtime->stadiacast_udp_base_port,
+        runtime->stadiacast_max_controllers,
+        runtime->stadiacast_assistant_map,
+        runtime->stadiacast_rumble_enabled ? "true" : "false",
+        runtime->stadiacast_deadzone);
     return written < 0 || (size_t)written >= output_size ? -1 : written;
 }
 

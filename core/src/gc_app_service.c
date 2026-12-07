@@ -13,6 +13,7 @@
 #include "gc_app_pad.h"
 #include "gc_runtime_commands.h"
 #include "gc_log_tail.h"
+#include "gc_stadiacast.h"
 /* Diagnostic is additive: keep the platform SDK, exclude resident providers. */
 #if defined(__PROSPERO__) && !defined(GC_APP_SERVICE_DIAGNOSTIC)
 #define GC_APP_SERVICE_RESIDENT 1
@@ -180,6 +181,11 @@ static struct json_object *app_caps(void)
     BOOL(o,"device_inventory",0);
     BOOL(o,"background_output",0); BOOL(o,"usb_vda",0);
     BOOL(o,"effects",1); STR(o,"effects_scope","connected_app_owned_pad_only");
+#if defined(GC_APP_STADIACAST)
+    BOOL(o,"stadiacast",1);
+#else
+    BOOL(o,"stadiacast",0);
+#endif
 #ifdef GC_APP_SERVICE_RESIDENT
     BOOL(o,"setup",1); BOOL(o,"bluetooth",1); BOOL(o,"console_id",1);
     BOOL(o,"device_inventory",1); BOOL(o,"motion",1);
@@ -722,6 +728,158 @@ static int app_update_command(GcAppService *s, const char *cmd, char *out,
 }
 #endif
 
+#if defined(GC_APP_STADIACAST)
+static int app_sc_num(const char *text, unsigned lo, unsigned hi, unsigned *outv)
+{
+    char *end = NULL;
+    if (!text || !*text) return -1;
+    errno = 0;
+    unsigned long parsed = strtoul(text, &end, 10);
+    if (errno || end == text || *end || parsed < lo || parsed > hi) return -1;
+    *outv = (unsigned)parsed;
+    return 0;
+}
+
+static int app_sc_bool(const char *text, int *outv)
+{
+    if (!strcmp(text,"1") || !strcmp(text,"true") || !strcmp(text,"on") || !strcmp(text,"yes")) { *outv=1; return 0; }
+    if (!strcmp(text,"0") || !strcmp(text,"false")|| !strcmp(text,"off")|| !strcmp(text,"no")) { *outv=0; return 0; }
+    return -1;
+}
+
+static void app_sc_fill(const GcRuntimeConfig *r, GcStadiacastConfig *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->enabled = r->stadiacast_enabled;
+    c->http_port = r->stadiacast_http_port;
+    c->https_port = r->stadiacast_https_port;
+    c->ntp_port = r->stadiacast_ntp_port;
+    c->udp_base_port = r->stadiacast_udp_base_port;
+    c->max_controllers = r->stadiacast_max_controllers;
+    c->assistant_map = (GcStadiacastAssistantMap)r->stadiacast_assistant_map;
+    c->rumble_enabled = r->stadiacast_rumble_enabled;
+    c->deadzone = r->stadiacast_deadzone;
+}
+
+static int app_sc_apply(GcRuntimeConfig *r, const char *key, const char *val)
+{
+    unsigned n = 0; int b = 0;
+    if (!strcmp(key,"enabled")) { if (app_sc_bool(val,&b)) return -1; r->stadiacast_enabled=b; return 0; }
+    if (!strcmp(key,"rumble_enabled")) { if (app_sc_bool(val,&b)) return -1; r->stadiacast_rumble_enabled=b; return 0; }
+    if (!strcmp(key,"http_port")) { if (app_sc_num(val,1,65535,&n)) return -1; r->stadiacast_http_port=(uint16_t)n; return 0; }
+    if (!strcmp(key,"https_port")) { if (app_sc_num(val,1,65535,&n)) return -1; r->stadiacast_https_port=(uint16_t)n; return 0; }
+    if (!strcmp(key,"ntp_port")) { if (app_sc_num(val,1,65535,&n)) return -1; r->stadiacast_ntp_port=(uint16_t)n; return 0; }
+    if (!strcmp(key,"udp_base_port")) { if (app_sc_num(val,1024,65528,&n)) return -1; r->stadiacast_udp_base_port=(uint16_t)n; return 0; }
+    if (!strcmp(key,"max_controllers")) { if (app_sc_num(val,1,4,&n)) return -1; r->stadiacast_max_controllers=n; return 0; }
+    if (!strcmp(key,"assistant_map")) { if (app_sc_num(val,0,2,&n)) return -1; r->stadiacast_assistant_map=(int)n; return 0; }
+    if (!strcmp(key,"deadzone")) { if (app_sc_num(val,0,120,&n)) return -1; r->stadiacast_deadzone=n; return 0; }
+    return -1;
+}
+
+static int app_stadiacast_status(GcAppService *s, char *out, size_t cap)
+{
+    char raw[1024];
+    GcRuntimeConfig r;
+    struct json_object *o, *cfg;
+    gc_stadiacast_build_status_json(raw, sizeof raw);
+    o = json_tokener_parse(raw);
+    if (!o) o = json_object_new_object();
+    BOOL(o,"ok",1);
+    if (gc_config_snapshot(s->config, &r, NULL) == 0) {
+        cfg = json_object_new_object();
+        BOOL(cfg,"enabled",r.stadiacast_enabled);
+        NUM(cfg,"http_port",r.stadiacast_http_port);
+        NUM(cfg,"https_port",r.stadiacast_https_port);
+        NUM(cfg,"ntp_port",r.stadiacast_ntp_port);
+        NUM(cfg,"udp_base_port",r.stadiacast_udp_base_port);
+        NUM(cfg,"max_controllers",r.stadiacast_max_controllers);
+        NUM(cfg,"assistant_map",r.stadiacast_assistant_map);
+        BOOL(cfg,"rumble_enabled",r.stadiacast_rumble_enabled);
+        NUM(cfg,"deadzone",r.stadiacast_deadzone);
+        json_object_object_add(o,"config",cfg);
+    }
+    return app_json(o,out,cap);
+}
+
+static int app_stadiacast_start(GcAppService *s, char *out, size_t cap)
+{
+    GcRuntimeConfig r;
+    GcStadiacastConfig cfg;
+    GcStadiacastStatus st;
+    char err[256] = "";
+    struct json_object *o;
+    if (gc_config_snapshot(s->config, &r, NULL) != 0)
+        return app_error("config_unavailable",NULL,out,cap);
+    if (!r.stadiacast_enabled) {
+        r.stadiacast_enabled = 1;
+        if (gc_config_save_runtime(s->config, &r, err, sizeof err) != 0)
+            return app_error("config_save_failed",err,out,cap);
+        if (app_sync(s)) return app_error("config_saved_but_sync_failed",NULL,out,cap);
+    }
+    app_sc_fill(&r, &cfg);
+    gc_stadiacast_init(&cfg);
+    if (!gc_stadiacast_start()) {
+        gc_stadiacast_get_status(&st);
+        o = json_object_new_object();
+        BOOL(o,"ok",0); BOOL(o,"applied",0); STR(o,"error","stadiacast_start_failed");
+        NUM(o,"bind_errno",st.bind_errno); STR(o,"bind_errstr",st.bind_errstr);
+        app_json(o,out,cap);
+        return -1;
+    }
+    return snprintf(out,cap,"{\"ok\":true,\"applied\":true,\"running\":true}\n")<0?-1:0;
+}
+
+static int app_stadiacast_stop(GcAppService *s, char *out, size_t cap)
+{
+    GcRuntimeConfig r;
+    char err[256] = "";
+    int persisted = 1;
+    struct json_object *o;
+    gc_stadiacast_stop();
+    if (gc_config_snapshot(s->config, &r, NULL) == 0 && r.stadiacast_enabled) {
+        r.stadiacast_enabled = 0;
+        if (gc_config_save_runtime(s->config, &r, err, sizeof err) != 0) persisted = 0;
+        else if (app_sync(s)) persisted = 0;
+    } else {
+        persisted = 0;
+    }
+    o = json_object_new_object();
+    BOOL(o,"ok",1); BOOL(o,"applied",1); BOOL(o,"running",0);
+    BOOL(o,"config_persisted",persisted);
+    return app_json(o,out,cap);
+}
+
+static int app_stadiacast_set(GcAppService *s, const char *arg, char *out, size_t cap)
+{
+    const char *sep;
+    char key[64];
+    size_t klen;
+    GcRuntimeConfig r;
+    char err[256] = "";
+    struct json_object *o;
+    int running;
+    if (!arg) arg = "";
+    sep = strchr(arg, '=');
+    if (!sep || sep == arg || !sep[1]) return app_error("invalid_argument",NULL,out,cap);
+    klen = (size_t)(sep - arg);
+    if (klen >= sizeof key) return app_error("invalid_argument",NULL,out,cap);
+    memcpy(key, arg, klen); key[klen] = '\0';
+    if (gc_config_snapshot(s->config, &r, NULL) != 0)
+        return app_error("config_unavailable",NULL,out,cap);
+    if (app_sc_apply(&r, key, sep + 1) != 0)
+        return app_error("invalid_value",NULL,out,cap);
+    if (gc_config_save_runtime(s->config, &r, err, sizeof err) != 0)
+        return app_error("config_save_failed",err,out,cap);
+    if (app_sync(s)) return app_error("config_saved_but_sync_failed",NULL,out,cap);
+    running = gc_stadiacast_is_running();
+    o = json_object_new_object();
+    BOOL(o,"ok",1); STR(o,"key",key); BOOL(o,"applied",0); BOOL(o,"pending",1);
+    BOOL(o,"restart_required",running);
+    STR(o,"effect", running ? "restart_required" : "persisted_for_next_start");
+    return app_json(o,out,cap);
+}
+#endif
+
 static int app_command_locked(GcAppService *s,const char *cmd,const char *arg,char *out,size_t cap)
 {
     if(!arg) arg="";
@@ -730,7 +888,7 @@ static int app_command_locked(GcAppService *s,const char *cmd,const char *arg,ch
     if(!strncmp(cmd,"AUDIO_",6)) return gc_service_audio_command(s->audio,cmd,arg,out,cap);
     for(const unsigned char *p=(const unsigned char *)arg;*p;p++)
         if(*p<32 || *p==127) return app_error("invalid_argument",NULL,out,cap);
-    const char *noarg[]={"PING","START","STOP","RESTART","RELOAD","RUNTIME_GET","DUALSENSE_FX_STATUS","DUALSENSE_RUMBLE_STOP","PROFILES","PROFILE_FILES","DEVICES","CONTROLLERS","UPDATE_CHECK","UPDATE_DOWNLOAD","UPDATE_ROLLBACK","UPDATE_INSTALL"};
+    const char *noarg[]={"PING","START","STOP","RESTART","RELOAD","RUNTIME_GET","DUALSENSE_FX_STATUS","DUALSENSE_RUMBLE_STOP","PROFILES","PROFILE_FILES","DEVICES","CONTROLLERS","UPDATE_CHECK","UPDATE_DOWNLOAD","UPDATE_ROLLBACK","UPDATE_INSTALL","STADIACAST_STATUS","STADIACAST_START","STADIACAST_STOP"};
     for(size_t i=0;i<sizeof(noarg)/sizeof(noarg[0]);i++)
         if(!strcmp(cmd,noarg[i]) && *arg) return app_error("unexpected_argument",NULL,out,cap);
     {
@@ -774,6 +932,14 @@ static int app_command_locked(GcAppService *s,const char *cmd,const char *arg,ch
         gc_app_pad_stop(&s->pad);
         return snprintf(out,cap,"{\"ok\":true,\"accepted\":true,\"pending\":true,\"applied\":false}\n")<0?-1:0;
     }
+#if defined(GC_APP_STADIACAST)
+    if(!strcmp(cmd,"STADIACAST_STATUS")) return app_stadiacast_status(s,out,cap);
+    if(!strcmp(cmd,"STADIACAST_START")) return app_stadiacast_start(s,out,cap);
+    if(!strcmp(cmd,"STADIACAST_STOP")) return app_stadiacast_stop(s,out,cap);
+    if(!strcmp(cmd,"STADIACAST_SET")) return app_stadiacast_set(s,arg,out,cap);
+#else
+    if(!strncmp(cmd,"STADIACAST_",11)) return app_error("stadiacast_not_compiled",NULL,out,cap);
+#endif
     if(!strcmp(cmd,"START") || !strcmp(cmd,"STOP") || !strcmp(cmd,"RESTART") || !strcmp(cmd,"RELOAD")) {
         char error[256]="";
 #ifdef GC_APP_SERVICE_RESIDENT
@@ -784,7 +950,11 @@ static int app_command_locked(GcAppService *s,const char *cmd,const char *arg,ch
             s->features_started=0;
         }
 #endif
-        if(!strcmp(cmd,"STOP") || !strcmp(cmd,"RESTART")) {s->running=0; gc_app_pad_stop(&s->pad);}
+        if(!strcmp(cmd,"STOP") || !strcmp(cmd,"RESTART")) {s->running=0; gc_app_pad_stop(&s->pad);
+#if defined(GC_APP_STADIACAST)
+        gc_stadiacast_stop();
+#endif
+        }
         if(!strcmp(cmd,"RELOAD") && gc_config_reload(s->config,error,sizeof(error)))
             return app_error("reload_failed",error,out,cap);
         if(!strcmp(cmd,"START") || !strcmp(cmd,"RESTART")) {
@@ -884,6 +1054,9 @@ static int app_close_checked(GcAppService *s)
     /* Unsupported external teardown is a refusal, never a best-effort close.
      * Preserve borrowed config/audio/capture and the ORIGINAL lease. */
     if(app_release_blocker(s)) goto retained;
+#if defined(GC_APP_STADIACAST)
+    gc_stadiacast_close();
+#endif
     if(s->capture) gc_service_audio_close(s->audio);
     else if(gc_service_audio_close_checked(s->audio)) goto retained;
     s->audio=NULL;

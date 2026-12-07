@@ -1,0 +1,118 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* StadiaCast rumble: the console's requested pad_output (strong/weak) becomes a
+ * GamepadVibrationMessage_V2 on the GAME link, nested five deep, wrapped in a
+ * WireHeader2 record with id 0x0066 and handed to link.c for DTLS.
+ *
+ * All pacing lives here, never in the slot:
+ *   - a level change goes out at once,
+ *   - an unchanged level is refreshed every GCS_SC_RUMBLE_REFRESH_MS,
+ *   - GCS_SC_RUMBLE_WATCHDOG_MS after the console last updated its output the
+ *     motors are explicitly zeroed, exactly once per lapse.
+ *
+ * sl->last_rumble_ms is owned by whoever fills sl->out: it is the arrival time
+ * of the last OUTPUT UPDATE, not of our last send, so send pacing uses the
+ * file-static s_last_send[] below and leaves that field alone. At most one
+ * record per slot per tick; no allocation, no I/O, no vpad_*. */
+
+#include "gc_stadiacast_internal.h"
+
+/* Worst case for this nesting is well under 80 bytes; leave real headroom. */
+#define GCS_SC_VIB_MAX 128u
+
+static uint64_t s_last_send[GCS_SC_MAX_SLOTS];  /* 0 = never sent */
+static uint8_t  s_zeroed[GCS_SC_MAX_SLOTS];     /* watchdog zero already sent */
+
+/* A slot can only carry rumble once the RPC layer is up and a game link
+ * exists; a slot on its way out is never fed again. */
+static int sc_rumble_sendable(const GcsScSlot *sl)
+{
+    return sl->state >= GCS_SC_RPC_READY && sl->state < GCS_SC_CLOSING &&
+           sl->game_link >= 0;
+}
+
+void gcs_sc_rumble_tick(uint64_t now_ms)
+{
+    GcsScRuntime *rt = gcs_sc_rt();
+    uint8_t payload[GCS_SC_VIB_MAX];
+    uint8_t frame[GCS_SC_FRAME_BUF_MAX];
+    int i;
+
+    if (rt == NULL) return;
+
+    for (i = 0; i < GCS_SC_MAX_SLOTS; ++i) {
+        GcsScSlot *sl = &rt->slots[i];
+        uint32_t left, right;
+        uint64_t baseline, seq, ts_us;
+        size_t plen = 0, total;
+        int force_zero = 0;
+        int send = 0;
+
+        if (!sc_rumble_sendable(sl)) continue;
+
+        /* 0..255 per motor -> 0..65535 in the wire message. */
+        left  = (uint32_t)sl->out.strong * 257u;
+        right = (uint32_t)sl->out.weak * 257u;
+
+        if (now_ms >= sl->last_rumble_ms + (uint64_t)GCS_SC_RUMBLE_WATCHDOG_MS) {
+            /* The console stopped updating its output: silence the motors
+             * once, then stay quiet until a fresh update arrives. */
+            if (s_zeroed[i]) continue;
+            left = 0;
+            right = 0;
+            force_zero = 1;      /* write both zero fields explicitly */
+            send = 1;
+        } else if ((uint64_t)left != sl->rumble_left ||
+                   (uint64_t)right != sl->rumble_right) {
+            send = 1;            /* the level moved: report it at once */
+        } else if (!s_zeroed[i]) {
+            /* Unchanged: refresh only so the pad's own timer stays fed. */
+            baseline = s_last_send[i] != 0 ? s_last_send[i] : sl->last_rumble_ms;
+            if (now_ms >= baseline + (uint64_t)GCS_SC_RUMBLE_REFRESH_MS) send = 1;
+        }
+        if (!send) continue;
+
+        seq = sl->rumble_seq + 1u;    /* the first record of a slot carries 1 */
+        ts_us = now_ms * 1000u;
+
+        if (!gcs_vib_encode(payload, sizeof payload, &plen, sl->gamepad_id,
+                            left, right, seq, ts_us, force_zero)) {
+            gcs_sc_log("stadiacast slot %d: cannot encode vibration", i);
+            continue;
+        }
+        total = gcs_wire_pack(GCS_WIRE_ID_RTP, payload, plen,
+                              frame, sizeof frame);
+        if (total == 0) {
+            gcs_sc_log("stadiacast slot %d: cannot frame vibration", i);
+            continue;
+        }
+        /* gamepad_id 0 is legal: the reference sends it when the controller
+         * never reported one. A failed send keeps the old levels so the next
+         * tick retries the very same record. */
+        if (!gcs_sc_link_send_game(i, frame, total)) continue;
+
+        sl->rumble_left  = left;
+        sl->rumble_right = right;
+        sl->rumble_seq   = seq;
+        s_last_send[i]   = now_ms;
+
+        if (force_zero) s_zeroed[i] = 1;          /* one zero per lapse */
+        else if (left != 0u || right != 0u) s_zeroed[i] = 0;  /* re-arm */
+    }
+}
+
+void gcs_sc_rumble_reset_slot(int slot)
+{
+    GcsScRuntime *rt;
+
+    if (slot < 0 || slot >= GCS_SC_MAX_SLOTS) return;
+
+    s_last_send[slot] = 0;
+    s_zeroed[slot] = 0;
+
+    rt = gcs_sc_rt();
+    if (rt == NULL) return;
+
+    rt->slots[slot].rumble_left = 0;
+    rt->slots[slot].rumble_right = 0;
+    rt->slots[slot].rumble_seq = 0;
+}

@@ -1,0 +1,121 @@
+name: Build PS5 payload
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ps5-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: resident
+            elf: GhosttoothAPI.elf
+            dist: resident
+          - variant: resident-no-capture
+            elf: GhosttoothAPI-resident-no-capture.elf
+            dist: resident-no-capture
+    env:
+      PS5_PAYLOAD_SDK: /opt/ps5-payload-sdk
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang-18 lld-18 llvm-18 make wget unzip python3 python3-pyelftools \
+            zip xxd ca-certificates bsdmainutils
+
+      - name: Put LLVM 18 on PATH
+        run: |
+          set -euo pipefail
+          sudo ln -sf "$(command -v clang-18)" /usr/local/bin/clang || true
+          sudo ln -sf "$(command -v llvm-config-18)" /usr/local/bin/llvm-config
+          clang --version
+          llvm-config --version
+
+      - name: Download and extract PS5 payload SDK
+        run: |
+          set -euo pipefail
+          wget -q -O /tmp/ps5-payload-sdk.zip \
+            https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+          unzip -q /tmp/ps5-payload-sdk.zip -d /tmp/sdk-unpack
+          # The archive may unpack directly or into a nested ps5-payload-sdk/ directory.
+          if [ -d /tmp/sdk-unpack/ps5-payload-sdk ]; then
+            sudo mv /tmp/sdk-unpack/ps5-payload-sdk /opt/ps5-payload-sdk
+          elif [ -d /tmp/sdk-unpack/toolchain ]; then
+            sudo mkdir -p /opt/ps5-payload-sdk
+            sudo cp -a /tmp/sdk-unpack/. /opt/ps5-payload-sdk/
+          else
+            echo "::error::Unexpected SDK archive layout"
+            find /tmp/sdk-unpack -maxdepth 2 -print
+            exit 1
+          fi
+
+      - name: Install prebuilt portlibs (openssl, curl, json-c, psl, zstd, minizip, zlib)
+        run: |
+          set -euo pipefail
+          # The SDK zip ships an empty target/user/homebrew. Static port libs that
+          # GhosttoothAPI links (-lssl -lcrypto -lcurl -ljson-c -lpsl -lzstd -lminizip -lz)
+          # come from the pacbrew bundle and install under /opt/ps5-payload-sdk.
+          wget -q -O /tmp/ps5-payload-dev.tar.gz \
+            https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
+          sudo tar xzf /tmp/ps5-payload-dev.tar.gz -C /
+          test -f /opt/ps5-payload-sdk/toolchain/prospero.mk
+          ls -1 /opt/ps5-payload-sdk/target/user/homebrew/lib | head -n 40
+
+      - name: Verify linker dependencies are present
+        run: |
+          set -euo pipefail
+          for lib in ssl crypto curl json-c psl zstd minizip z; do
+            if ! ls /opt/ps5-payload-sdk/target/user/homebrew/lib/lib${lib}.* >/dev/null 2>&1; then
+              echo "::error::missing lib${lib} in target/user/homebrew/lib"
+              exit 1
+            fi
+          done
+          CA=/opt/ps5-payload-sdk/target/user/homebrew/etc/ca-bundle.crt
+          if [ ! -s "$CA" ]; then
+            echo "::error::missing $CA (needed by .incbin in core/src/gc_ca_bundle.S)"
+            exit 1
+          fi
+          echo "ca bundle: $CA ($(wc -c < "$CA") bytes)"
+          echo "all required portlibs present"
+
+      - name: Build ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          make -C GhosttoothAPI VARIANT=${{ matrix.variant }} PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+
+      - name: Stage artifacts
+        if: always()
+        run: |
+          mkdir -p dist/${{ matrix.dist }}
+          if [ -f "GhosttoothAPI/${{ matrix.elf }}" ]; then
+            cp "GhosttoothAPI/${{ matrix.elf }}" "dist/${{ matrix.dist }}/"
+            ls -l "dist/${{ matrix.dist }}/"
+          else
+            echo "::warning::expected ELF GhosttoothAPI/${{ matrix.elf }} was not produced"
+          fi
+
+      - name: Upload ${{ matrix.dist }} payload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghosttooth-${{ matrix.dist }}
+          path: dist/${{ matrix.dist }}/
+          if-no-files-found: warn
+          retention-days: 14

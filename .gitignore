@@ -20,3 +20,11 @@ ui/.title-id
 audit/
 # generated XMB art previews (rebuild with tools/make-xmb-art.sh)
 ui/sce_sys/preview/
+
+# StadiaCast DTLS private key material — never commit
+GhosttoothAPI/certs/privkey.pem
+GhosttoothAPI/certs/privkey.bin
+GhosttoothAPI/certs/*.key
+GhosttoothAPI/certs/*_key.pem
+GhosttoothAPI/certs/certs_embed.h
+GhosttoothAPI/certs/stadia_cert_data.h

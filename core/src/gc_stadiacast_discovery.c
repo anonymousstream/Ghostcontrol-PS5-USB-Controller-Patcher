@@ -1,0 +1,300 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* StadiaCast discovery: the display's single identity (display_id /
+ * display_token), the controller registration slots and the HTTP route table.
+ * A "slot" here is a Stadia controller registration, NOT a console player
+ * slot: the display advertises one identity while several controllers may
+ * register against it, and each registration gets its own token.
+ *
+ * Nothing here allocates, opens a socket, prints or links DTLS: claim() only
+ * marks a slot REGISTERED, and link.c opens UDP/DTLS when that controller's
+ * first datagram arrives. Every entry point runs with the runtime lock held
+ * by its caller. */
+
+#include "gc_stadiacast_internal.h"
+
+#include <stdio.h>
+#include <string.h>
+
+/* Longer paths are never one of ours (the HTTP layer caps paths at 128). */
+#define GCS_SC_ROUTE_PATH_MAX 192u
+#define GCS_SC_DEFAULT_POLL_MS 250u
+
+/* "<updatecheck status=\"noupdate\"/>" - 31 bytes, no XML declaration. */
+static const char k_noupdate[] = "<updatecheck status=\"noupdate\"/>";
+
+/* s_token_seq makes every generated token unique for the process lifetime;
+ * s_token_calls is a salt bumped on every claim. */
+static uint32_t s_token_seq;
+static uint32_t s_token_calls;
+static int sc_streq(const char *a, const char *b)
+{
+    if (a == NULL || b == NULL) return 0;
+    while (*a != '\0' && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static int sc_starts_with(const char *s, const char *prefix)
+{
+    if (s == NULL || prefix == NULL) return 0;
+    while (*prefix != '\0') { if (*s != *prefix) return 0; s++; prefix++; }
+    return 1;
+}
+
+static void sc_copy_id(char *dst, size_t cap, const char *src)
+{
+    size_t i = 0;
+    if (dst == NULL || cap == 0) return;
+    if (src != NULL) while (i + 1u < cap && src[i] != '\0') { dst[i] = src[i]; i++; }
+    dst[i] = '\0';
+}
+
+/* The display is the box itself: lan_ip:443, never empty. */
+static void sc_set_display_id(const GcsScRuntime *rt, GcsScSlot *sl)
+{
+    const char *ip = (rt != NULL && rt->lan_ip[0] != '\0') ? rt->lan_ip : "0.0.0.0";
+    snprintf(sl->display_id, sizeof sl->display_id, "%.40s:443", ip);
+}
+
+/* Token = "%08x%08x%08x" of (monotonic sequence, slot index, claim salt):
+ * 24 hex chars, always non-empty, unique per process, written only once per
+ * registration so the controller may re-poll with the same token. */
+static void sc_make_token(GcsScSlot *sl, int idx)
+{
+    s_token_seq++;
+    snprintf(sl->display_token, sizeof sl->display_token, "%08x%08x%08x",
+             (unsigned)s_token_seq, (unsigned)idx, (unsigned)s_token_calls);
+}
+
+/* Eviction is the only way a registered controller is displaced, and it is
+ * conservative: a REGISTERED slot becomes evictable only after
+ * GCS_SC_REGISTER_IDLE_MS of silence, oldest first. Returns the slot index,
+ * or -1 when every slot is still fresh. */
+static int sc_evict_oldest(const GcsScRuntime *rt, uint64_t now_ms)
+{
+    int i, best = -1;
+    uint64_t best_ms = 0;
+
+    for (i = 0; i < GCS_SC_MAX_SLOTS; i++) {
+        const GcsScSlot *sl = &rt->slots[i];
+        if (sl->state != GCS_SC_REGISTERED) continue;
+        if (now_ms < sl->registered_ms) continue;
+        if (now_ms - sl->registered_ms < GCS_SC_REGISTER_IDLE_MS) continue;
+        if (best < 0 || sl->registered_ms < best_ms) { best = i; best_ms = sl->registered_ms; }
+    }
+    return best;
+}
+
+/* Wipe every per-connection field; pad is centred by gcs_sc_input_neutral. */
+static void sc_slot_begin(GcsScSlot *sl, int idx, uint64_t now_ms)
+{
+    *sl = (GcsScSlot){ 0 };       /* disp_link/game_link fixed up below */
+    sl->slot = idx;
+    sl->state = GCS_SC_REGISTERED;
+    sl->registered_ms = now_ms;
+    sl->last_rx_ms = now_ms;
+    sl->pps_ms = now_ms;
+    sl->disp_link = -1;
+    sl->game_link = -1;
+    gcs_sc_input_neutral(sl);
+}
+
+int gcs_sc_slot_claim(const GcsRegisterRequest *req, uint32_t poll_ms)
+{
+    GcsScRuntime *rt = gcs_sc_rt();
+    GcsScSlot *sl;
+    uint32_t interval;
+    uint64_t now_ms;
+    const char *dev;
+    int i, idx = -1;
+
+    if (rt == NULL) return -1;
+
+    /* poll_ms is only a hint (some clients insist on non-zero); the route
+     * always echoes 250 and the slot stores nothing from it. */
+    interval = (poll_ms == 0u) ? GCS_SC_DEFAULT_POLL_MS : poll_ms;
+    now_ms = gcs_sc_now_ms();
+    s_token_calls++;
+
+    for (i = 0; i < GCS_SC_MAX_SLOTS; i++)
+        if (rt->slots[i].state == GCS_SC_FREE) { idx = i; break; }
+    if (idx < 0) idx = sc_evict_oldest(rt, now_ms);
+    if (idx < 0) return -1;
+
+    sl = &rt->slots[idx];
+    dev = (req != NULL && req->device_id[0] != '\0') ? req->device_id : "";
+    sc_slot_begin(sl, idx, now_ms);
+    sc_copy_id(sl->device_id, sizeof sl->device_id, dev);
+    snprintf(sl->registration_id, sizeof sl->registration_id, "local-%.40s",
+             sl->device_id);
+    sc_set_display_id(rt, sl);
+    sc_make_token(sl, idx);
+    gcs_sc_log("stadiacast: slot %d registered device='%s' poll=%ums",
+               idx, sl->device_id, (unsigned)interval);
+    return idx;
+}
+
+int gcs_sc_slot_by_token(const char *token)
+{
+    GcsScRuntime *rt = gcs_sc_rt();
+    int i;
+
+    if (rt == NULL || token == NULL || token[0] == '\0') return -1;
+    for (i = 0; i < GCS_SC_MAX_SLOTS; i++) {
+        const GcsScSlot *sl = &rt->slots[i];
+        if (sl->state < GCS_SC_REGISTERED || sl->state >= GCS_SC_CLOSING) continue;
+        if (sl->display_token[0] != '\0' && sc_streq(sl->display_token, token))
+            return i;
+    }
+    return -1;
+}
+
+int gcs_sc_slot_tick(uint64_t now_ms)
+{
+    GcsScRuntime *rt = gcs_sc_rt();
+    int i, changed = 0;
+
+    if (rt == NULL) return 0;
+    for (i = 0; i < GCS_SC_MAX_SLOTS; i++) {
+        GcsScSlot *sl = &rt->slots[i];
+        if (sl->state != GCS_SC_REGISTERED) continue;
+        if (gcs_sc_link_connected(i)) continue;
+        if (now_ms < sl->registered_ms) continue;
+        if (now_ms - sl->registered_ms < GCS_SC_REGISTER_IDLE_MS) continue;
+        /* Nothing ever linked up: hand the slot to the loop, which owns
+         * CLOSING -> FREE once links and the vpad entry are torn down. */
+        sl->state = GCS_SC_CLOSING;
+        sl->want_remove = 1;
+        changed++;
+    }
+    return changed;
+}
+
+static int sc_empty(size_t *out_len, int *status, int code)
+{
+    *out_len = 0;
+    *status = code;
+    return 1;
+}
+
+/* Copy n bytes into the response, or report that it does not fit (the caller
+ * then answers a bodiless 500 instead). */
+static int sc_body(const void *src, size_t n, char *out, size_t cap,
+                   size_t *out_len, int *status, int code)
+{
+    if (n > cap || (n != 0 && (out == NULL || src == NULL))) return 0;
+    if (n != 0) memcpy(out, src, n);
+    *out_len = n;
+    *status = code;
+    return 1;
+}
+
+/* The encoders never overrun cap; a refusal becomes a bodiless 500. */
+static int sc_encoded(size_t wrote, size_t cap, size_t *out_len, int *status)
+{
+    if (wrote > cap) return sc_empty(out_len, status, 500);
+    *out_len = wrote;
+    *status = 200;
+    return 1;
+}
+
+int gcs_sc_route(const char *method, const char *path,
+                 const uint8_t *body, size_t body_len, int is_tls,
+                 char *out, size_t cap, size_t *out_len, int *status)
+{
+    GcsScRuntime *rt;
+    GcsScSlot *sl;
+    char p[GCS_SC_ROUTE_PATH_MAX];
+    size_t n = 0, wrote = 0;
+    int i, idx;
+
+    if (method == NULL || path == NULL || out_len == NULL || status == NULL)
+        return 0;
+    *out_len = 0;
+    *status = 0;
+
+    /* Exact path match; strip a query string without mutating the caller's
+     * buffer. Longer than any route we serve -> not handled. */
+    while (path[n] != '\0' && path[n] != '?') {
+        if (n + 1u >= sizeof p) return 0;
+        p[n] = path[n];
+        n++;
+    }
+    p[n] = '\0';
+
+    if (sc_streq(method, "GET")) {
+        if (sc_streq(p, "/generate_204")) return sc_empty(out_len, status, 204);
+        /* Chromecast device probing we deliberately do not answer. */
+        if (sc_starts_with(p, "/cast/chromecast/device/android")) return 0;
+        if (sc_streq(p, "/cast/chromecast/device/stadiaconfig"))
+            return sc_body("{}", 2u, out, cap, out_len, status, 200);
+        return 0;
+    }
+    if (!sc_streq(method, "POST")) return 0;
+
+    /* Port 80 stays minimal: probes only, everything below is TLS-only. */
+    if (!is_tls) return 0;
+
+    if (sc_streq(p, "/service/update2"))
+        return sc_body(k_noupdate, sizeof k_noupdate - 1u,
+                       out, cap, out_len, status, 200);
+    if (sc_streq(p, "/log/batch"))                  /* clearcut telemetry */
+        return sc_empty(out_len, status, 200);
+    if (sc_streq(p, "/v1:ResolveDiscovery"))
+        return sc_empty(out_len, status, 200);
+    if (sc_streq(p, "/gmsg"))
+        return sc_empty(out_len, status, 200);      /* no long-poll here */
+
+    rt = gcs_sc_rt();
+
+    if (sc_streq(p, "/v1:FirmwareVersionCheck")) {
+        if (out == NULL || cap == 0) return sc_empty(out_len, status, 500);
+        if (!gcs_disc_encode_fw_check((uint8_t *)(void *)out, cap, &wrote))
+            return sc_empty(out_len, status, 500);
+        return sc_encoded(wrote, cap, out_len, status);
+    }
+
+    if (sc_streq(p, "/v1:RegisterController")) {
+        GcsRegisterRequest req;
+        if (rt == NULL) return sc_empty(out_len, status, 500);
+        if (!gcs_disc_parse_register(body, body_len, &req))
+            return sc_empty(out_len, status, 400);
+        idx = gcs_sc_slot_claim(&req, GCS_SC_DEFAULT_POLL_MS);
+        if (idx < 0) return sc_empty(out_len, status, 500);
+        sl = &rt->slots[idx];
+        /* claim() always fills display_id and display_token, which keeps the
+         * display oneof present whenever the controller asked for discovery;
+         * an empty token here would power the pad off. */
+        if (out == NULL || cap == 0) return sc_empty(out_len, status, 500);
+        if (!gcs_disc_encode_register_response((uint8_t *)(void *)out, cap, &wrote,
+                                               sl->registration_id,
+                                               GCS_SC_DEFAULT_POLL_MS,
+                                               sl->display_token,
+                                               sl->display_id,
+                                               sl->display_token))
+            return sc_empty(out_len, status, 500);
+        return sc_encoded(wrote, cap, out_len, status);
+    }
+
+    if (sc_streq(p, "/v1:DiscoverDisplay")) {
+        if (rt == NULL) return sc_empty(out_len, status, 500);
+        idx = -1;
+        for (i = 0; i < GCS_SC_MAX_SLOTS; i++)
+            if (rt->slots[i].state >= GCS_SC_REGISTERED &&
+                rt->slots[i].state < GCS_SC_CLOSING) { idx = i; break; }
+        if (idx < 0) idx = gcs_sc_slot_claim(NULL, GCS_SC_DEFAULT_POLL_MS);
+        if (idx < 0) return sc_empty(out_len, status, 500);
+        sl = &rt->slots[idx];
+        if (sl->display_id[0] == '\0') sc_set_display_id(rt, sl);
+        if (sl->display_token[0] == '\0') {
+            s_token_calls++;
+            sc_make_token(sl, idx);
+        }
+        if (out == NULL || cap == 0) return sc_empty(out_len, status, 500);
+        if (!gcs_disc_encode_discover_response((uint8_t *)(void *)out, cap, &wrote,
+                                               sl->display_id, sl->display_token))
+            return sc_empty(out_len, status, 500);
+        return sc_encoded(wrote, cap, out_len, status);
+    }
+
+    return 0;   /* unhandled: the HTTP layer answers 404 */
+}

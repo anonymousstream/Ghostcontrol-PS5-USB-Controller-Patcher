@@ -80,7 +80,22 @@ SOURCES := \
 	$(SRC)/gc_update_policy.c \
 	$(SRC)/gc_install.c \
 	$(SRC)/gc_notify.c \
-	$(SRC)/gc_ca_bundle.S
+	$(SRC)/gc_ca_bundle.S \
+	$(SRC)/gc_stadiacast.c \
+	$(SRC)/gc_stadiacast_certs.c \
+	$(SRC)/gc_stadiacast_proto.c \
+	$(SRC)/gc_stadiacast_net.c \
+	$(SRC)/gc_stadiacast_stun.c \
+	$(SRC)/gc_stadiacast_dtls.c \
+	$(SRC)/gc_stadiacast_sock.c \
+	$(SRC)/gc_stadiacast_pad.c \
+	$(SRC)/gc_stadiacast_rpc.c \
+	$(SRC)/gc_stadiacast_link.c \
+	$(SRC)/gc_stadiacast_rumble.c \
+	$(SRC)/gc_stadiacast_discovery.c \
+	$(SRC)/gc_stadiacast_http.c \
+	$(SRC)/gc_stadiacast_http_parse.c \
+	$(SRC)/gc_stadiacast_loop.c
 
 # Explicit additive diagnostic closure: the real ordinary service modules only.
 # Full resident sources above remain the default and are never replaced.
@@ -90,6 +105,13 @@ VARIANT_CFLAGS := -DGC_APP_SERVICE_DIAGNOSTIC=1
 endif
 ifeq ($(VARIANT),resident-no-capture)
 VARIANT_CFLAGS := -DGC_APP_SERVICE_NO_AUDIO_CAPTURE=1
+endif
+
+# The diagnostic variant replaces SOURCES without the StadiaCast receiver, so it
+# must not define the macro or the link would fail. Every variant that compiles
+# gc_stadiacast_*.c carries the guard.
+ifneq ($(VARIANT),diagnostic)
+VARIANT_CFLAGS += -DGC_APP_STADIACAST=1
 endif
 
 # CA path must be set before CFLAGS so .incbin embeds the real bundle.

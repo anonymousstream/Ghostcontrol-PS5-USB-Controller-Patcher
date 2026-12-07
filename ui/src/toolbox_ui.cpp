@@ -780,6 +780,7 @@ std::vector<Section> build_screens()
     sections.push_back(build_screen_updates());
     sections.push_back(build_screen_diagnostics());
     sections.push_back(build_screen_audio());
+    sections.push_back(build_screen_stadiacast());
     sections.push_back(build_screen_donate());
     sections.push_back(build_screen_about());
     return sections;
