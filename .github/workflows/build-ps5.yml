@@ -95,6 +95,14 @@ jobs:
           echo "ca bundle: $CA ($(wc -c < "$CA") bytes)"
           echo "all required portlibs present"
 
+      - name: Materialize DTLS credentials
+        env:
+          GCS_FULLCHAIN_PEM: ${{ secrets.STADIACAST_TLS_FULLCHAIN_PEM }}
+          GCS_PRIVKEY_PEM: ${{ secrets.STADIACAST_TLS_PRIVKEY_PEM }}
+        run: |
+          set -euo pipefail
+          python3 tools/gen-certs-embed.py
+
       - name: Build ${{ matrix.variant }}
         run: |
           set -euo pipefail
