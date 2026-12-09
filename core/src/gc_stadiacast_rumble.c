@@ -18,9 +18,13 @@
 
 /* Worst case for this nesting is well under 80 bytes; leave real headroom. */
 #define GCS_SC_VIB_MAX 128u
+/* 300 ms is long enough to feel, short enough to read as a deliberate test. */
+#define GCS_SC_RUMBLE_TEST_MS 300u
 
 static uint64_t s_last_send[GCS_SC_MAX_SLOTS];  /* 0 = never sent */
 static uint8_t  s_zeroed[GCS_SC_MAX_SLOTS];     /* watchdog zero already sent */
+static uint8_t  s_test_pending[GCS_SC_MAX_SLOTS];
+static uint64_t s_test_end[GCS_SC_MAX_SLOTS];
 
 /* A slot can only carry rumble once the RPC layer is up and a game link
  * exists; a slot on its way out is never fed again. */
@@ -28,6 +32,27 @@ static int sc_rumble_sendable(const GcsScSlot *sl)
 {
     return sl->state >= GCS_SC_RPC_READY && sl->state < GCS_SC_CLOSING &&
            sl->game_link >= 0;
+}
+
+void gcs_sc_rumble_test(int slot)
+{
+    if (slot < 0 || slot >= GCS_SC_MAX_SLOTS) return;
+    /* The tick consumes this from the loop thread without the runtime lock. */
+    __atomic_store_n(&s_test_pending[slot], 1, __ATOMIC_SEQ_CST);
+}
+
+/* True only when the next tick would really put this slot's pulse on the wire. */
+int gcs_sc_rumble_can_test(int slot)
+{
+    GcsScRuntime *rt;
+    int ok;
+
+    if (slot < 0 || slot >= GCS_SC_MAX_SLOTS) return 0;
+    gcs_sc_lock();
+    rt = gcs_sc_rt();
+    ok = (rt != NULL && rt->running && sc_rumble_sendable(&rt->slots[slot]));
+    gcs_sc_unlock();
+    return ok;
 }
 
 void gcs_sc_rumble_tick(uint64_t now_ms)
@@ -46,14 +71,43 @@ void gcs_sc_rumble_tick(uint64_t now_ms)
         size_t plen = 0, total;
         int force_zero = 0;
         int send = 0;
+        int pulse = 0, pulse_end = 0;
 
-        if (!sc_rumble_sendable(sl)) continue;
+        if (!sc_rumble_sendable(sl)) {
+            /* A slot that cannot carry rumble must never keep an armed pulse:
+             * the next controller to occupy this index would inherit it. */
+            __atomic_store_n(&s_test_pending[i], 0, __ATOMIC_SEQ_CST);
+            s_test_end[i] = 0;
+            continue;
+        }
+
+        /* A test pulse overrides only what goes on the wire. sl->out and
+         * sl->last_rumble_ms stay owned by the protocol layer, so a console
+         * update during the pulse is neither clobbered nor lost and the
+         * watchdog keeps measuring real OUTPUT UPDATE arrivals. */
+        if (__atomic_exchange_n(&s_test_pending[i], 0, __ATOMIC_SEQ_CST))
+            s_test_end[i] = now_ms + GCS_SC_RUMBLE_TEST_MS;
+        pulse = (s_test_end[i] != 0);
+        if (pulse && now_ms >= s_test_end[i]) {
+            s_test_end[i] = 0;
+            pulse = 0;
+            pulse_end = 1;
+        }
 
         /* 0..255 per motor -> 0..65535 in the wire message. */
         left  = (uint32_t)sl->out.strong * 257u;
         right = (uint32_t)sl->out.weak * 257u;
+        if (pulse) { left = 255u * 257u; right = 255u * 257u; }
 
-        if (now_ms >= sl->last_rumble_ms + (uint64_t)GCS_SC_RUMBLE_WATCHDOG_MS) {
+        if (pulse || pulse_end) {
+            /* The pulse and the record that ends it are never silenced by the
+             * watchdog, and the end record always reaches the wire. */
+            if (pulse_end || (uint64_t)left != sl->rumble_left ||
+                (uint64_t)right != sl->rumble_right) {
+                send = 1;
+                if (pulse_end && left == 0u && right == 0u) force_zero = 1;
+            }
+        } else if (now_ms >= sl->last_rumble_ms + (uint64_t)GCS_SC_RUMBLE_WATCHDOG_MS) {
             /* The console stopped updating its output: silence the motors
              * once, then stay quiet until a fresh update arrives. */
             if (s_zeroed[i]) continue;
@@ -108,6 +162,8 @@ void gcs_sc_rumble_reset_slot(int slot)
 
     s_last_send[slot] = 0;
     s_zeroed[slot] = 0;
+    s_test_pending[slot] = 0;
+    s_test_end[slot] = 0;
 
     rt = gcs_sc_rt();
     if (rt == NULL) return;

@@ -168,6 +168,26 @@ int gc_stadiacast_disconnect_slot(unsigned slot)
     gcs_sc_wake_signal();      /* prompt removal, not the next poll timeout */
     return 1;
 }
+const char *gc_stadiacast_slot_state_name(int state)
+{
+    switch (state) {
+    case GCS_SC_FREE:      return "EMPTY";
+    case GCS_SC_REGISTERED:return "HTTPS_REGISTERED";
+    case GCS_SC_DTLS_UP:   return "DTLS_UP";
+    case GCS_SC_RPC_READY: return "RPC_READY";
+    case GCS_SC_STREAMING: return "STREAMING";
+    case GCS_SC_CLOSING:   return "CLOSING";
+    case GCS_SC_FAILED:    return "FAILED";
+    default:               return "UNKNOWN";
+    }
+}
+int gc_stadiacast_test_rumble(unsigned slot)
+{
+    if (slot >= GC_STADIACAST_MAX_CONTROLLERS) return -1;
+    if (!gcs_sc_rumble_can_test((int)slot)) return -1;
+    gcs_sc_rumble_test((int)slot);
+    return 0;
+}
 /* last_seen_ms is an AGE (ms since last datagram), not a timestamp; uint32 caps ~49 days. */
 void gc_stadiacast_get_status(GcStadiacastStatus *status)
 {
@@ -191,6 +211,7 @@ void gc_stadiacast_get_status(GcStadiacastStatus *status)
         GcStadiacastSlotStatus *o = &status->slots[i];
         int live = (sl->state >= GCS_SC_REGISTERED && sl->state < GCS_SC_CLOSING);
         o->active = live;
+        o->state = (int)sl->state;
         o->pps = sl->pps;
         snprintf(o->controller_id, sizeof o->controller_id, "%s", sl->device_id);
         o->last_seen_ms = (live && sl->last_rx_ms != 0 && now >= sl->last_rx_ms)

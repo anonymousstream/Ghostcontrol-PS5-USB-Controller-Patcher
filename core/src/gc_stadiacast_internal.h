@@ -167,6 +167,8 @@ int  gcs_sc_link_connected(int slot);
 
 /* gc_stadiacast_rumble.c */
 void gcs_sc_rumble_tick(uint64_t now_ms);
+void gcs_sc_rumble_test(int slot);   /* arm a short test pulse for the next tick */
+int  gcs_sc_rumble_can_test(int slot);  /* 1 = the next tick would really send it */
 void gcs_sc_rumble_reset_slot(int slot);
 
 /* gc_stadiacast_discovery.c */

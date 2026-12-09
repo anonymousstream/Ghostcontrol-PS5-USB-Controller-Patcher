@@ -33,6 +33,7 @@ typedef struct {
     char controller_id[64];
     uint16_t pps;
     uint32_t last_seen_ms;
+    int state;                /* GcsScSlotState value, mirrored for status/UI */
 } GcStadiacastSlotStatus;
 
 typedef struct {
@@ -57,6 +58,8 @@ int  gc_stadiacast_is_running(void);
 void gc_stadiacast_get_status(GcStadiacastStatus *status);
 int  gc_stadiacast_set_enabled(int enabled);
 int  gc_stadiacast_disconnect_slot(unsigned slot);
+int  gc_stadiacast_test_rumble(unsigned slot);   /* 0 = armed, -1 = not ready */
+const char *gc_stadiacast_slot_state_name(int state);  /* never NULL */
 
 void gc_stadiacast_build_status_json(char *buf, size_t size);
 
