@@ -14,6 +14,8 @@
 #include "gc_runtime_commands.h"
 #include "gc_log_tail.h"
 #include "gc_stadiacast.h"
+#include "gc_log_sink.h"
+#include "gc_stadiacast_dns.h"
 /* Diagnostic is additive: keep the platform SDK, exclude resident providers. */
 #if defined(__PROSPERO__) && !defined(GC_APP_SERVICE_DIAGNOSTIC)
 #define GC_APP_SERVICE_RESIDENT 1
@@ -337,6 +339,28 @@ static void app_ipc_log(void *ctx,const char *message)
     GcAppService *s=ctx; pthread_mutex_lock(&s->mutex);
     app_log(s,message);
     pthread_mutex_unlock(&s->mutex);
+}
+/* app_log_sink serialises writes to the service log under s_sink_lock.
+ * The app_service mutex (s->mutex) is always acquired BEFORE s_sink_lock,
+ * never after, so there is no lock cycle. */
+static pthread_mutex_t s_sink_lock = PTHREAD_MUTEX_INITIALIZER;
+static int s_sink_log_fd = -1;
+static void app_log_sink(const char *line)
+{
+    char buf[512];
+    size_t len, done = 0;
+    ssize_t w;
+    if (line == NULL) return;
+    (void)pthread_mutex_lock(&s_sink_lock);
+    if (s_sink_log_fd < 0) { pthread_mutex_unlock(&s_sink_lock); return; }
+    len = (size_t)snprintf(buf, sizeof buf, "%s\n", line);
+    while (done < len) {
+        w = write(s_sink_log_fd, buf + done, len - done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        done += (size_t)w;
+    }
+    pthread_mutex_unlock(&s_sink_lock);
 }
 static int app_fx(GcAppService *s,char *out,size_t cap)
 {
@@ -777,6 +801,13 @@ static int app_sc_apply(GcRuntimeConfig *r, const char *key, const char *val)
     if (!strcmp(key,"max_controllers")) { if (app_sc_num(val,1,4,&n)) return -1; r->stadiacast_max_controllers=n; return 0; }
     if (!strcmp(key,"assistant_map")) { if (app_sc_num(val,0,2,&n)) return -1; r->stadiacast_assistant_map=(int)n; return 0; }
     if (!strcmp(key,"deadzone")) { if (app_sc_num(val,0,120,&n)) return -1; r->stadiacast_deadzone=n; return 0; }
+    if (!strcmp(key,"dns_enabled")) { if (app_sc_bool(val,&b)) return -1; r->stadiacast_dns_enabled=b; return 0; }
+    if (!strcmp(key,"dns_upstream")) {
+        struct in_addr tmp;
+        if (inet_pton(AF_INET, val, &tmp) != 1) return -1;
+        (void)snprintf(r->stadiacast_dns_upstream, sizeof r->stadiacast_dns_upstream, "%s", val);
+        return 0;
+    }
     return -1;
 }
 
@@ -789,6 +820,8 @@ static int app_stadiacast_status(GcAppService *s, char *out, size_t cap)
     o = json_tokener_parse(raw);
     if (!o) o = json_object_new_object();
     BOOL(o,"ok",1);
+    BOOL(o,"dns_active",gc_dns_active());
+    STR(o,"dns_bind_err",gc_dns_bind_error());
     if (gc_config_snapshot(s->config, &r, NULL) == 0) {
         cfg = json_object_new_object();
         BOOL(cfg,"enabled",r.stadiacast_enabled);
@@ -800,6 +833,8 @@ static int app_stadiacast_status(GcAppService *s, char *out, size_t cap)
         NUM(cfg,"assistant_map",r.stadiacast_assistant_map);
         BOOL(cfg,"rumble_enabled",r.stadiacast_rumble_enabled);
         NUM(cfg,"deadzone",r.stadiacast_deadzone);
+        BOOL(cfg,"dns_enabled",r.stadiacast_dns_enabled);
+        STR(cfg,"dns_upstream",r.stadiacast_dns_upstream);
         json_object_object_add(o,"config",cfg);
     }
     return app_json(o,out,cap);
@@ -830,18 +865,28 @@ static int app_stadiacast_start(GcAppService *s, char *out, size_t cap)
         app_json(o,out,cap);
         return -1;
     }
+    gc_stadiacast_get_status(&st);
+    if (r.stadiacast_dns_enabled) {
+        if (gc_dns_start(st.lan_ip, r.stadiacast_dns_upstream) != 0)
+            app_log(s, "[StadiaCast] dns inactive");
+    }
     return snprintf(out,cap,"{\"ok\":true,\"applied\":true,\"running\":true}\n")<0?-1:0;
 }
 
 static void app_stadiacast_autostart(GcAppService *s)
 {
     char out[512] = "";
+    int started;
     if (!s->runtime.stadiacast_enabled) return;
     for (int attempt = 0; attempt < 3; attempt++) {
-        if (app_stadiacast_start(s, out, sizeof(out)) == 0) {
-            app_log(s, "[StadiaCast] autostart ok");
+        if (pthread_mutex_lock(&s->mutex)) return;
+        started = (app_stadiacast_start(s, out, sizeof(out)) == 0);
+        if (started) {
+            (void)app_log(s, "[StadiaCast] autostart ok");
+            if (pthread_mutex_unlock(&s->mutex)) return;
             return;
         }
+        if (pthread_mutex_unlock(&s->mutex)) return;
         if (attempt < 2) {
             struct timespec pause = {1, 0};
             nanosleep(&pause, NULL);
@@ -857,6 +902,7 @@ static int app_stadiacast_stop(GcAppService *s, char *out, size_t cap)
     int persisted = 1;
     struct json_object *o;
     gc_stadiacast_stop();
+    gc_dns_stop();
     if (gc_config_snapshot(s->config, &r, NULL) == 0 && r.stadiacast_enabled) {
         r.stadiacast_enabled = 0;
         if (gc_config_save_runtime(s->config, &r, err, sizeof err) != 0) persisted = 0;
@@ -974,6 +1020,7 @@ static int app_command_locked(GcAppService *s,const char *cmd,const char *arg,ch
         if(!strcmp(cmd,"STOP") || !strcmp(cmd,"RESTART")) {s->running=0; gc_app_pad_stop(&s->pad);
 #if defined(GC_APP_STADIACAST)
         gc_stadiacast_stop();
+        gc_dns_stop();
 #endif
         }
         if(!strcmp(cmd,"RELOAD") && gc_config_reload(s->config,error,sizeof(error)))
@@ -1076,6 +1123,7 @@ static int app_close_checked(GcAppService *s)
      * Preserve borrowed config/audio/capture and the ORIGINAL lease. */
     if(app_release_blocker(s)) goto retained;
 #if defined(GC_APP_STADIACAST)
+    gc_dns_stop();
     gc_stadiacast_close();
 #endif
     if(s->capture) gc_service_audio_close(s->audio);
@@ -1098,6 +1146,10 @@ static int app_close_checked(GcAppService *s)
 #endif
         gc_config_close(s->config); s->config=NULL;
     }
+    gc_log_sink_set(NULL);
+    (void)pthread_mutex_lock(&s_sink_lock);
+    s_sink_log_fd = -1;
+    (void)pthread_mutex_unlock(&s_sink_lock);
     if(s->log_fd>=0) {
         if(app_log(s,"close")) {pthread_mutex_unlock(&s->mutex); goto retained;}
         int fd=s->log_fd; s->log_fd=-1;
@@ -1168,6 +1220,10 @@ GcAppService *gc_app_service_open_audio(const char *root,unsigned short port,cha
         if(s->log_fd>=0) { close(s->log_fd); s->log_fd=-1; }
         snprintf(error,error_size,"normal log unavailable"); goto fail;
     }
+    (void)pthread_mutex_lock(&s_sink_lock);
+    s_sink_log_fd = s->log_fd;
+    (void)pthread_mutex_unlock(&s_sink_lock);
+    gc_log_sink_set(app_log_sink);
     uint64_t boot=0; int random_fd=open("/dev/urandom",O_RDONLY);
     ssize_t n=random_fd<0?-1:read(random_fd,&boot,sizeof(boot));
     if(random_fd>=0) close(random_fd);

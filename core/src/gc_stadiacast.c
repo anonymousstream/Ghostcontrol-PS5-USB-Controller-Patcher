@@ -4,6 +4,7 @@
  * four gcs_sc_* hooks linked here, which keeps this file host-testable. */
 #include "gc_stadiacast.h"
 #include "gc_stadiacast_internal.h"
+#include "gc_log_sink.h"
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -54,12 +55,15 @@ uint64_t gcs_sc_now_us(void)
 void gcs_sc_log(const char *fmt, ...)
 {
     char buf[256];
+    char line[300];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     buf[sizeof buf - 1] = '\0';
-    fprintf(stderr, "[StadiaCast] %s\n", buf);
+    (void)snprintf(line, sizeof line, "[StadiaCast] %s", buf);
+    (void)fprintf(stderr, "%s\n", line);
+    gc_log_sink_emit(line);
 }
 
 /* Normalise in place; a zeroed config (the NULL case) becomes 80/443/123/40000, 4 slots. */
