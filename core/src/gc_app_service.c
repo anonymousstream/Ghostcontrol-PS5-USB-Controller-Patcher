@@ -354,6 +354,7 @@ static void app_log_sink(const char *line)
     (void)pthread_mutex_lock(&s_sink_lock);
     if (s_sink_log_fd < 0) { pthread_mutex_unlock(&s_sink_lock); return; }
     len = (size_t)snprintf(buf, sizeof buf, "%s\n", line);
+    if (len >= sizeof buf) len = sizeof buf - 1;
     while (done < len) {
         w = write(s_sink_log_fd, buf + done, len - done);
         if (w < 0 && errno == EINTR) continue;
@@ -883,7 +884,7 @@ static void app_stadiacast_autostart(GcAppService *s)
         started = (app_stadiacast_start(s, out, sizeof(out)) == 0);
         if (started) {
             (void)app_log(s, "[StadiaCast] autostart ok");
-            if (pthread_mutex_unlock(&s->mutex)) return;
+            pthread_mutex_unlock(&s->mutex);
             return;
         }
         if (pthread_mutex_unlock(&s->mutex)) return;
