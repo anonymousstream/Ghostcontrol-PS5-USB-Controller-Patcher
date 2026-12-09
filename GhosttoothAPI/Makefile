@@ -95,12 +95,14 @@ SOURCES := \
 	$(SRC)/gc_stadiacast_discovery.c \
 	$(SRC)/gc_stadiacast_http.c \
 	$(SRC)/gc_stadiacast_http_parse.c \
-	$(SRC)/gc_stadiacast_loop.c
+	$(SRC)/gc_stadiacast_loop.c \
+	$(SRC)/gc_log_sink.c \
+	$(SRC)/gc_stadiacast_dns.c
 
 # Explicit additive diagnostic closure: the real ordinary service modules only.
 # Full resident sources above remain the default and are never replaced.
 ifeq ($(VARIANT),diagnostic)
-SOURCES := $(addprefix $(SRC)/,$(addsuffix .c,gc_app_service gc_runtime_commands gc_app_pad gc_config gc_controller_commands gc_profile gc_ini gc_ipc gc_log_tail gc_service_audio gc_service_capture audio/gc_audio audio/gc_audio_capture audio/gc_audio_capture_sce audio/gc_audio_settings audio/gc_audio_dsp gc_file_safety))
+SOURCES := $(addprefix $(SRC)/,$(addsuffix .c,gc_app_service gc_runtime_commands gc_app_pad gc_config gc_controller_commands gc_profile gc_ini gc_ipc gc_log_tail gc_service_audio gc_service_capture audio/gc_audio audio/gc_audio_capture audio/gc_audio_capture_sce audio/gc_audio_settings audio/gc_audio_dsp gc_file_safety gc_log_sink gc_stadiacast_dns))
 VARIANT_CFLAGS := -DGC_APP_SERVICE_DIAGNOSTIC=1
 endif
 ifeq ($(VARIANT),resident-no-capture)
