@@ -78,6 +78,8 @@ typedef struct {
     int stadiacast_assistant_map;       /* 0=touchpad, 1=mute, 2=none */
     int stadiacast_rumble_enabled;
     unsigned stadiacast_deadzone;       /* 0..120 */
+    int stadiacast_dns_enabled;
+    char stadiacast_dns_upstream[64];
 } GcRuntimeConfig;
 
 typedef struct GcConfigStore GcConfigStore;

@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 
 #define GC_CONFIG_FILE_MAX (64u * 1024u)
@@ -87,7 +88,7 @@ static const char k_default_runtime[] =
     "settings_entry_owner=auto\n"
     "\n"
     "[stadiacast]\n"
-    "enabled=false\n"
+    "enabled=true\n"
     "http_port=80\n"
     "https_port=443\n"
     "ntp_port=123\n"
@@ -95,7 +96,9 @@ static const char k_default_runtime[] =
     "max_controllers=4\n"
     "assistant_map=0\n"
     "rumble_enabled=true\n"
-    "deadzone=10\n";
+    "deadzone=10\n"
+    "dns_enabled=true\n"
+    "dns_upstream=192.168.1.1\n";
 
 static const char k_default_controllers[] =
     "# Ghostcontrol controller overrides. Built-in hardware support remains\n"
@@ -577,6 +580,9 @@ runtime_defaults(GcRuntimeConfig *runtime)
     runtime->stadiacast_assistant_map = 0;
     runtime->stadiacast_rumble_enabled = 1;
     runtime->stadiacast_deadzone = 10;
+    runtime->stadiacast_dns_enabled = 1;
+    (void)snprintf(runtime->stadiacast_dns_upstream,
+                   sizeof(runtime->stadiacast_dns_upstream), "192.168.1.1");
 }
 
 static int
@@ -606,6 +612,13 @@ parse_unsigned(const char *value, unsigned minimum, unsigned maximum,
         return -1;
     *output = (unsigned)parsed;
     return 0;
+}
+
+static int
+is_valid_ipv4(const char *value)
+{
+    struct in_addr address;
+    return value && inet_pton(AF_INET, value, &address) == 1;
 }
 
 static int
@@ -773,6 +786,15 @@ runtime_entry(void *context, const char *section, const char *key,
         if (strcasecmp(key, "deadzone") == 0)
             return parse_unsigned(value, 0, 120,
                                   &runtime->stadiacast_deadzone);
+        if (strcasecmp(key, "dns_enabled") == 0)
+            return parse_bool(value, &runtime->stadiacast_dns_enabled);
+        if (strcasecmp(key, "dns_upstream") == 0) {
+            if (!is_valid_ipv4(value)) return -1;
+            (void)snprintf(runtime->stadiacast_dns_upstream,
+                           sizeof(runtime->stadiacast_dns_upstream), "%s",
+                           value);
+            return 0;
+        }
         /* No terminal goto: like [ghostpad], an unmatched key falls through to
          * the shared "unknown config key" error below. */
     }
@@ -1285,6 +1307,9 @@ serialize_runtime(const GcRuntimeConfig *runtime, char *output,
         runtime->stadiacast_assistant_map < 0 ||
         runtime->stadiacast_assistant_map > 2 ||
         runtime->stadiacast_deadzone > 120 ||
+        (runtime->stadiacast_dns_enabled != 0 &&
+         runtime->stadiacast_dns_enabled != 1) ||
+        !is_valid_ipv4(runtime->stadiacast_dns_upstream) ||
         runtime->stadiacast_http_port == runtime->stadiacast_https_port ||
         runtime->stadiacast_http_port == runtime->stadiacast_ntp_port ||
         runtime->stadiacast_https_port == runtime->stadiacast_ntp_port)
@@ -1334,7 +1359,9 @@ serialize_runtime(const GcRuntimeConfig *runtime, char *output,
         "max_controllers=%u\n"
         "assistant_map=%d\n"
         "rumble_enabled=%s\n"
-        "deadzone=%u\n",
+        "deadzone=%u\n"
+        "dns_enabled=%s\n"
+        "dns_upstream=%s\n",
         runtime->autostart ? "true" : "false",
         runtime->run_in_background ? "true" : "false",
         runtime->daemon_mode ? "true" : "false",
@@ -1364,7 +1391,9 @@ serialize_runtime(const GcRuntimeConfig *runtime, char *output,
         runtime->stadiacast_max_controllers,
         runtime->stadiacast_assistant_map,
         runtime->stadiacast_rumble_enabled ? "true" : "false",
-        runtime->stadiacast_deadzone);
+        runtime->stadiacast_deadzone,
+        runtime->stadiacast_dns_enabled ? "true" : "false",
+        runtime->stadiacast_dns_upstream);
     return written < 0 || (size_t)written >= output_size ? -1 : written;
 }
 
