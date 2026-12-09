@@ -34,6 +34,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -46,6 +49,7 @@
 #ifndef GC_UPDATE_DATA_ROOT
 #define GC_UPDATE_DATA_ROOT GC_DATA_ROOT
 #endif
+#define APP_PID_PATH GC_DATA_ROOT "/GhosttoothAPI.pid"
 /* Installed titles live one folder per title id here. The updater replaces the
  * entries of that folder once the app has closed. */
 #ifndef GC_INSTALL_ROOT
@@ -829,6 +833,23 @@ static int app_stadiacast_start(GcAppService *s, char *out, size_t cap)
     return snprintf(out,cap,"{\"ok\":true,\"applied\":true,\"running\":true}\n")<0?-1:0;
 }
 
+static void app_stadiacast_autostart(GcAppService *s)
+{
+    char out[512] = "";
+    if (!s->runtime.stadiacast_enabled) return;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (app_stadiacast_start(s, out, sizeof(out)) == 0) {
+            app_log(s, "[StadiaCast] autostart ok");
+            return;
+        }
+        if (attempt < 2) {
+            struct timespec pause = {1, 0};
+            nanosleep(&pause, NULL);
+        }
+    }
+    fprintf(stderr, "[StadiaCast] autostart failed: %s\n", out);
+}
+
 static int app_stadiacast_stop(GcAppService *s, char *out, size_t cap)
 {
     GcRuntimeConfig r;
@@ -1260,6 +1281,95 @@ int gc_app_service_resident_colour(GcAppService *s, unsigned char rgb[3]);
 void gc_service_output_apply(const unsigned char rgb[3]);
 static volatile sig_atomic_t app_exit_requested;
 static void app_signal(int signo) { (void)signo; app_exit_requested=1; }
+
+static void app_pid_guard(void)
+{
+    struct stat st;
+    int present = 0;
+    pid_t old_pid = 0;
+
+    if (lstat(APP_PID_PATH, &st) == 0)
+        present = 1;
+    else if (errno != ENOENT)
+        fprintf(stderr, "app-service: pid guard lstat warning: %s\n", strerror(errno));
+
+    if (present) {
+        int fd = open(APP_PID_PATH, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) {
+            fprintf(stderr, "app-service: pid guard open warning: %s\n", strerror(errno));
+        } else {
+            char buf[64];
+            ssize_t got = read(fd, buf, sizeof(buf) - 1);
+            if (got > 0) {
+                buf[got] = '\0';
+                char *endptr = NULL;
+                errno = 0;
+                long parsed = strtol(buf, &endptr, 10);
+                char *scan = endptr;
+                while (*scan == ' ' || *scan == '\t' || *scan == '\r' || *scan == '\n') ++scan;
+                if (errno == 0 && endptr != buf && *scan == '\0' && parsed > 0)
+                    old_pid = (pid_t)parsed;
+            }
+            if (close(fd)) { /* ignore */ }
+        }
+    }
+
+    if (old_pid != 0 && old_pid != getpid()) {
+        if (kill(old_pid, 0) == 0) {
+            int sock = socket(AF_INET, SOCK_STREAM, 0);
+            if (sock >= 0) {
+                struct sockaddr_in addr;
+                memset(&addr, 0, sizeof(addr));
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(GC_APP_SERVICE_PORT);
+                if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1) {
+                    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                        (void)send(sock, "GC1 STADIACAST_STOP\n", 20, 0);
+                        (void)send(sock, "GC1 EXIT\n", 9, 0);
+                    }
+                }
+                (void)shutdown(sock, SHUT_RDWR);
+                (void)close(sock);
+            }
+            struct timespec wait_ts = {0, 20000000};
+            int wait_tries;
+            for (wait_tries = 0; wait_tries < 15; wait_tries++) {
+                (void)nanosleep(&wait_ts, NULL);
+                if (kill(old_pid, 0) != 0 && errno == ESRCH) break;
+            }
+            if (wait_tries == 15) {
+                (void)kill(old_pid, SIGKILL);
+                (void)nanosleep(&wait_ts, NULL);
+            }
+        }
+        if (unlink(APP_PID_PATH) && errno != ENOENT)
+            fprintf(stderr, "app-service: pid guard unlink warning: %s\n", strerror(errno));
+    }
+
+    {
+        int fd = open(APP_PID_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+        if (fd < 0) {
+            fprintf(stderr, "app-service: pid guard write open warning: %s\n", strerror(errno));
+            return;
+        }
+        char text[64];
+        int text_len = snprintf(text, sizeof(text), "%ld\n", (long)getpid());
+        if (text_len > 0 && text_len < (int)sizeof(text)) {
+            ssize_t total = 0;
+            while (total < text_len) {
+                ssize_t w = write(fd, text + total, (size_t)(text_len - (int)total));
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) break;
+                total += w;
+            }
+            if (total < text_len)
+                fprintf(stderr, "app-service: pid guard write incomplete warning\n");
+        }
+        if (fsync(fd)) { /* ignore */ }
+        if (close(fd)) { /* ignore */ }
+    }
+}
+
 int main(int argc,char **argv)
 {
     const char *root=GC_APP_SERVICE_ROOT; unsigned short port=GC_APP_SERVICE_PORT;
@@ -1273,9 +1383,13 @@ int main(int argc,char **argv)
         } else {fprintf(stderr,"usage: %s [--root private-directory] [--port 1024..65535]\n",argv[0]); return 2;}
     }
     signal(SIGINT,app_signal); signal(SIGTERM,app_signal);
+    app_pid_guard();
     char error[256]=""; GcAppService *s=gc_app_service_open(root,port,error,sizeof(error));
     if(!s) {fprintf(stderr,"app-service: %s\n",error); return 1;}
     printf("app-service: local console port %u; normal app-owned output only\n",s->port); fflush(stdout);
+#if defined(GC_APP_STADIACAST)
+    app_stadiacast_autostart(s);
+#endif
     int status=0;
     while(!app_exit_requested) {
         pthread_mutex_lock(&s->mutex);
