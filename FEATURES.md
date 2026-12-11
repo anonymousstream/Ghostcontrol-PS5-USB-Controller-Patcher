@@ -34,6 +34,7 @@ the command vocabulary. Those two files are the specification to port against.
 | Console serial + openpsid reads | `gc_console_id.c` | `CONSOLE_ID` | wired+host-tested (worker fetch) |
 | Virtual DualSense + slot assignment | `gc_main.c`, `gc_vda_klog.c` | `FORCE_VDA`, `REBIND`, `STATUS` | slots/status wired+host-tested; rebind/VDA-reset policy-refused (system assignment kept) |
 | GhostPad (network pad transport) | `src/ghostPad/gc_ghostpad.c` | `RUNTIME_GET/SET ghostpad_*` | wired+host-tested (runtime toggles) |
+| StadiaCast: Stadia controller over Wi-Fi (input) | `gc_stadiacast*.c` (http, discovery, link, dtls, pad) | `RUNTIME_GET/SET stadiacast_*` | target-verified (input works on a PS5 console, live test 2026-12-11); host harness 32/32; rumble from games not implemented (test pulse only); assistant_map: touchpad only, mute unmapped |
 | DS4 passthrough / game bridge | `gc_ds4_bridge.c`, `gc_ds4_game.c`, `gc_ds4_policy.c`, `gc_ds4_source.c` | `RUNTIME_SET wireless_ds4` | wired+host-tested (runtime toggle; input side only) |
 | Service control (start/stop/restart) | `gc_main.c`, `gc_state.c` | `START`, `STOP`, `RESTART`, `RELOAD` | wired+host-tested (rows) |
 | Settings (autostart, daemon, ports…) | `gc_config.c` | `RUNTIME_GET`, `RUNTIME_SET` | wired+host-tested (runtime rows) |

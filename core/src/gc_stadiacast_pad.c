@@ -28,8 +28,10 @@ static uint32_t gcs_pad_buttons(uint32_t b)
     if (b & (1u << 6))  out |= PAD_L3;
     if (b & (1u << 7))  out |= PAD_R3;
 
-    if (b & (1u << 5))  out |= PAD_OPTIONS;    /* Options */
-    if (b & (1u << 4))  out |= PAD_CREATE;     /* Menu */
+    /* Swapped on real hardware: the Stadia left (bit 5) button is the PS5
+     * Create position and the right (bit 4) button is Options. */
+    if (b & (1u << 5))  out |= PAD_CREATE;     /* left */
+    if (b & (1u << 4))  out |= PAD_OPTIONS;    /* right */
     if (b & (1u << 16)) out |= PAD_PS;         /* Stadia button */
 
     if (b & (1u << 0))  out |= PAD_UP;
@@ -37,7 +39,8 @@ static uint32_t gcs_pad_buttons(uint32_t b)
     if (b & (1u << 2))  out |= PAD_LEFT;
     if (b & (1u << 3))  out |= PAD_RIGHT;
 
-    /* bits 10 (Assistant) and 11 (Capture) have no PS5 equivalent. */
+    /* bit 10 (Assistant) is routed by cfg.assistant_map in the caller;
+     * bit 11 (Capture) has no PS5 equivalent. */
     return out;
 }
 
@@ -98,6 +101,11 @@ void gcs_sc_input_apply(GcsScSlot *sl, const GcsInputReport *rep)
     if (!sl || !rep) return;
 
     buttons = gcs_pad_buttons(rep->buttons);
+    /* assistant_map: TOUCHPAD -> touchpad click. MUTE: pad_state has no mute
+     * bit, so MUTE and NONE both leave the Assistant button unmapped. */
+    if ((rep->buttons & (1u << 10)) &&
+        gcs_sc_rt()->cfg.assistant_map == GC_STADIACAST_ASSISTANT_TOUCHPAD)
+        buttons |= PAD_TOUCHPAD;
     if (rep->l2 > 30u) buttons |= PAD_L2;
     if (rep->r2 > 30u) buttons |= PAD_R2;
 
