@@ -71,6 +71,10 @@ typedef struct {
 int   gcs_tl_init(void);          /* build both server contexts; idempotent; 0 ok, <0 fail */
 void  gcs_tl_shutdown(void);
 int   gcs_tl_ready(void);         /* 1 if contexts exist */
+/* "sha-256 AA:BB:..." of the certificate the DTLS context presents: what the
+ * WebRTC answer must carry, since the controller checks the peer certificate
+ * against it. Needs gcs_tl_init(). 1 on success. cap >= 104. */
+int   gcs_tl_fingerprint(char *out, size_t cap);
 int   gcs_tl_open(int slot, int is_game, GcsTlTransport transport,
                   uint32_t peer_ip_be, uint16_t peer_port, uint64_t now_ms);
                   /* returns link INDEX (0..GCS_TL_MAX_LINKS-1) or -1 if the pool is full */

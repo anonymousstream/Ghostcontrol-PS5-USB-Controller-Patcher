@@ -22,7 +22,8 @@ int gcs_wire_parse(const uint8_t *rec, size_t rec_len, uint16_t *id, const uint8
     if (total != rec_len || total < GCS_WIRE_HEADER_LEN) return 0;
     if (id) *id = (uint16_t)(rec[2] | (rec[3] << 8));
     if (payload) *payload = rec + GCS_WIRE_HEADER_LEN;
-    if (payload_len) *payload_len = total - GCS_WIRE_HEADER_LEN; return 1;
+    if (payload_len) *payload_len = total - GCS_WIRE_HEADER_LEN;
+    return 1;
 }
 int gcs_wire_id_valid(uint16_t id) { return (id >= 1u && id <= 0xFFu) || id == 0xFFFEu || id == 0xFFFFu; }
 
@@ -91,7 +92,8 @@ int gcs_pbr_tag(GcsPbReader *r, uint32_t *field, uint32_t *wire)
     if (!gcs_pbr_varint(r, &key)) return 0;
     if ((key >> 3) == 0 || (key >> 3) > 0x1FFFFFFFu) { r->ok = 0; return 0; }
     if (field) *field = (uint32_t)(key >> 3);
-    if (wire) *wire = (uint32_t)(key & 7u); return 1;
+    if (wire) *wire = (uint32_t)(key & 7u);
+    return 1;
 }
 int gcs_pbr_svarint(GcsPbReader *r, int32_t *v)
 {
@@ -133,13 +135,14 @@ int gcs_rpc_parse(const uint8_t *data, size_t len, GcsRpcIn *out)
         {   GcsPbReader in; const uint8_t *d = NULL; size_t n = 0;
             if (wire != 2 || seen) return 0;
             if (!gcs_pbr_bytes(&r, &d, &n)) return 0;
-            seen = 1; out->is_notification = (field == 3);
+            seen = 1; out->is_notification = (field == 3); out->is_response = (field == 2);
             gcs_pbr_init(&in, d, n);
             while (in.ok && in.p < in.end) {
                 uint32_t f, w;
                 if (!gcs_pbr_tag(&in, &f, &w)) return 0;
                 if (f == 1 && w == 0) { if (!gcs_pbr_varint(&in, &t)) return 0; out->ticket = (uint32_t)t; }
-                else if (f == 2 && w == 2) {
+                else if (out->is_response && f == 2 && w == 0) { if (!gcs_pbr_varint(&in, &t)) return 0; out->code = (uint32_t)t; }
+                else if ((out->is_response ? f == 4 : f == 2) && w == 2) {
                     if (!gcs_pbr_bytes(&in, &d, &n)) return 0;
                     out->has_payload = 1; out->payload = d; out->payload_len = n;
                 } else if (!gcs_pbr_skip(&in, w)) return 0;
@@ -162,7 +165,8 @@ int gcs_rpc_encode_response(uint8_t *out, size_t cap, size_t *out_len, uint32_t 
     }
     if (payload_len && !gcs_pbw_bytes(&w, 4, payload, payload_len)) return 0;
     if (!gcs_pbw_sub_end(&w, &sub)) return 0;
-    if (out_len) *out_len = w.len; return 1;
+    if (out_len) *out_len = w.len;
+    return 1;
 }
 
 /* ControllerToDisplay.message3 (oneof field 3) input report */
@@ -213,7 +217,8 @@ int gcs_vib_encode(uint8_t *out, size_t cap, size_t *out_len, uint32_t gamepad_i
     if ((emit_zero_fields || left != 0) && !gcs_pbw_uint(&w, 2, left)) return 0;
     if ((emit_zero_fields || right != 0) && !gcs_pbw_uint(&w, 3, right)) return 0;
     if (!gcs_pbw_sub_end(&w, &vib) || !gcs_pbw_sub_end(&w, &fb) || !gcs_pbw_sub_end(&w, &series) || !gcs_pbw_sub_end(&w, &ip)) return 0;
-    if (out_len) *out_len = w.len; return 1;
+    if (out_len) *out_len = w.len;
+    return 1;
 }
 
 /* discovery_api */
@@ -276,7 +281,8 @@ int gcs_disc_encode_register_response(uint8_t *out, size_t cap, size_t *out_len,
         if (display_id && display_id[0] && !gcs_pbw_string(&w, 1, display_id)) return 0;
         if (!gcs_pbw_string(&w, 4, display_token) || !gcs_pbw_sub_end(&w, &disp)) return 0;
     }
-    if (out_len) *out_len = w.len; return 1;
+    if (out_len) *out_len = w.len;
+    return 1;
 }
 int gcs_disc_encode_discover_response(uint8_t *out, size_t cap, size_t *out_len, const char *display_id, const char *display_token)
 {
@@ -285,5 +291,109 @@ int gcs_disc_encode_discover_response(uint8_t *out, size_t cap, size_t *out_len,
     gcs_pbw_init(&w, out, cap);
     if (display_id && display_id[0] && !gcs_pbw_string(&w, 1, display_id)) return 0;
     if (!gcs_pbw_string(&w, 4, display_token)) return 0;
-    if (out_len) *out_len = w.len; return 1;
+    if (out_len) *out_len = w.len;
+    return 1;
+}
+
+/* ---- Input as RTP + InputProtocolMessage ---------------------------- */
+int gcs_rtp_parse(const uint8_t *d, size_t len, const uint8_t **payload, size_t *plen)
+{
+    size_t off, cc;
+    if (len < 12u || (d[0] >> 6) != 2u) return 0;
+    cc = d[0] & 0x0Fu;
+    off = 12u + 4u * cc;
+    if (d[0] & 0x10u) {                                 /* header extension */
+        size_t xl;
+        if (len < off + 4u) return 0;
+        xl = 4u * (((size_t)d[off + 2] << 8) | d[off + 3]);
+        off += 4u + xl;
+    }
+    if (off > len) return 0;
+    if (d[0] & 0x20u) {                                 /* padding */
+        size_t pad = d[len - 1];
+        if (pad == 0 || off + pad > len) return 0;
+        len -= pad;
+    }
+    *payload = d + off; *plen = len - off;
+    return 1;
+}
+int gcs_rtp_build(uint8_t *out, size_t cap, size_t *out_len, uint8_t pt, uint16_t seq,
+                  uint32_t ts, uint32_t ssrc, int marker, const uint8_t *payload, size_t plen)
+{
+    if (!out || cap < 12u + plen || (plen && !payload)) return 0;
+    out[0] = 0x80; out[1] = (uint8_t)((marker ? 0x80u : 0u) | (pt & 0x7Fu));
+    out[2] = (uint8_t)(seq >> 8); out[3] = (uint8_t)seq;
+    out[4] = (uint8_t)(ts >> 24); out[5] = (uint8_t)(ts >> 16); out[6] = (uint8_t)(ts >> 8); out[7] = (uint8_t)ts;
+    out[8] = (uint8_t)(ssrc >> 24); out[9] = (uint8_t)(ssrc >> 16); out[10] = (uint8_t)(ssrc >> 8); out[11] = (uint8_t)ssrc;
+    if (plen) memcpy(out + 12, payload, plen);
+    if (out_len) *out_len = 12u + plen;
+    return 1;
+}
+/* GamepadMessage_V2: 2 buttons, 3..6 sint32 sticks, 7/8 triggers; omitted = unchanged by this message */
+static int gcs_gamepad_v2(const uint8_t *d, size_t n, GcsInputProto *o)
+{
+    GcsPbReader r; gcs_pbr_init(&r, d, n);
+    while (r.ok && r.p < r.end) {
+        uint32_t f, w;
+        if (!gcs_pbr_tag(&r, &f, &w)) return 0;
+        if (w == 0 && f >= 3 && f <= 6) {
+            int32_t sv = 0;
+            if (!gcs_pbr_svarint(&r, &sv)) return 0;
+            if (f == 3) { o->rep.lx = sv; o->mask |= GCS_IN_LX; } else if (f == 4) { o->rep.ly = sv; o->mask |= GCS_IN_LY; }
+            else if (f == 5) { o->rep.rx = sv; o->mask |= GCS_IN_RX; } else { o->rep.ry = sv; o->mask |= GCS_IN_RY; }
+        } else if (w == 0 && (f == 2 || f == 7 || f == 8)) {
+            uint64_t uv = 0;
+            if (!gcs_pbr_varint(&r, &uv)) return 0;
+            if (f == 2) { o->rep.buttons = (uint32_t)uv; o->mask |= GCS_IN_BUTTONS; }
+            else if (f == 7) { o->rep.l2 = (uint32_t)uv; o->mask |= GCS_IN_L2; }
+            else { o->rep.r2 = (uint32_t)uv; o->mask |= GCS_IN_R2; }
+        } else if (!gcs_pbr_skip(&r, w)) return 0;
+    }
+    return r.ok;
+}
+int gcs_input_proto_parse(const uint8_t *data, size_t len, GcsInputProto *out)
+{
+    GcsPbReader r;
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    gcs_pbr_init(&r, data, len);
+    while (r.ok && r.p < r.end) {
+        uint32_t f, w; const uint8_t *d = NULL; size_t n = 0;
+        if (!gcs_pbr_tag(&r, &f, &w)) return 0;
+        if (f == 5 && w == 2) { out->compressed = 1; if (!gcs_pbr_skip(&r, w)) return 0; continue; }
+        if (f != 7 || w != 2) { if (!gcs_pbr_skip(&r, w)) return 0; continue; }
+        if (!gcs_pbr_bytes(&r, &d, &n)) return 0;
+        {   GcsPbReader s; gcs_pbr_init(&s, d, n);
+            while (s.ok && s.p < s.end) {
+                uint32_t sf, sw;
+                if (!gcs_pbr_tag(&s, &sf, &sw)) return 0;
+                if (sf == 2 && sw == 0) {
+                    if (!gcs_pbr_varint(&s, &out->sequence_number)) return 0;
+                    out->has_series = 1;
+                } else if (sf == 4 && sw == 2) {       /* InputMessageSlim */
+                    const uint8_t *md = NULL; size_t mn = 0; GcsPbReader m;
+                    if (!gcs_pbr_bytes(&s, &md, &mn)) return 0;
+                    gcs_pbr_init(&m, md, mn);
+                    while (m.ok && m.p < m.end) {
+                        uint32_t mf, mw;
+                        if (!gcs_pbr_tag(&m, &mf, &mw)) return 0;
+                        if (mf == 5 && mw == 2) {
+                            const uint8_t *gd = NULL; size_t gn = 0;
+                            if (!gcs_pbr_bytes(&m, &gd, &gn) || !gcs_gamepad_v2(gd, gn, out)) return 0;
+                        } else if (!gcs_pbr_skip(&m, mw)) return 0;
+                    }
+                    if (!m.ok) return 0;
+                } else if (!gcs_pbr_skip(&s, sw)) return 0;
+            }
+            if (!s.ok) return 0;
+        }
+    }
+    return r.ok;
+}
+int gcs_input_ack_encode(uint8_t *out, size_t cap, size_t *out_len, uint64_t seq)
+{
+    GcsPbWriter w; gcs_pbw_init(&w, out, cap);
+    if (!gcs_pbw_uint(&w, 4, seq) || !w.ok) return 0;
+    if (out_len) *out_len = w.len;
+    return 1;
 }

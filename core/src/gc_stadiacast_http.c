@@ -181,7 +181,11 @@ static void s_tls_pump(GcsScHttpConn *c)
     ret = SSL_do_handshake(c->ssl);
     if (ret == 1) { c->state = GCS_SC_HCL_READ_REQUEST; c->req_len = 0u; }
     else if ((err = (long)SSL_get_error(c->ssl, ret)) != SSL_ERROR_WANT_READ &&
-             err != SSL_ERROR_WANT_WRITE) { S_CLOSE(c); return; }
+             err != SSL_ERROR_WANT_WRITE) {
+        gcs_sc_log("stadiacast: TLS handshake failed for '%s' (ssl error %ld: %s)", c->peer_sni,
+                   err, ERR_error_string(ERR_peek_last_error(), NULL));
+        S_CLOSE(c); return;
+    }
     s_flush(c); /* ship the server flight (or the tail of the finished one) */
     if (c->state == GCS_SC_HCL_CLOSE) S_CLOSE(c);
 }
@@ -206,6 +210,8 @@ static void s_read_request(GcsScHttpConn *c)
     } else {
         if (!gcs_sc_route(c->method, c->path, body, blen, c->is_tls,
                           rbody, sizeof rbody, &rout, &status)) { status = 404; rout = 0u; }
+        gcs_sc_log("stadiacast: %s %s%s -> %d (%u bytes in)", c->method, c->peer_sni, c->path,
+                   status, (unsigned)blen);
         (void)gcs_sc_http_build_response(c, status, (const uint8_t *)rbody, rout);
     }
     c->state = GCS_SC_HCL_WRITE_RESPONSE;

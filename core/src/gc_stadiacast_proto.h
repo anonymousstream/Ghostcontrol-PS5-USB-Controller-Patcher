@@ -85,6 +85,8 @@ int  gcs_pbr_skip(GcsPbReader *r, uint32_t wire);
 typedef struct {
     uint32_t ticket;
     int      is_notification;   /* 1 if outer oneof was 3, else 0 */
+    int      is_response;       /* 1 if outer oneof was 2 (code/payload as in encode_response) */
+    uint32_t code;              /* response status code, 0 = OK */
     int      has_payload;
     const uint8_t *payload;     /* points into the input buffer */
     size_t   payload_len;
@@ -112,6 +114,36 @@ typedef struct {
 
 /* Returns 1 if message3 was found and decoded, else 0. */
 int gcs_input_parse(const uint8_t *ctd, size_t len, GcsInputReport *out);
+
+/* ------------------------------------------------------------------ */
+/* Input as RTP + InputProtocolMessage (WireHeader2 0x66)              */
+/* ------------------------------------------------------------------ */
+
+#define GCS_IN_BUTTONS 0x01u
+#define GCS_IN_LX      0x02u
+#define GCS_IN_LY      0x04u
+#define GCS_IN_RX      0x08u
+#define GCS_IN_RY      0x10u
+#define GCS_IN_L2      0x20u
+#define GCS_IN_R2      0x40u
+
+typedef struct {
+    int      has_series;        /* a series with a sequence_number was seen */
+    uint64_t sequence_number;   /* to be acked */
+    int      compressed;        /* compressed_series seen (not decoded) */
+    uint32_t mask;             /* GCS_IN_* of the fields the series NAMED */
+    GcsInputReport rep;        /* named fields, later messages win; others 0 */
+} GcsInputProto;
+
+/* Strip an RTP header (v2, CSRC, extension, padding). 0 if not RTP. */
+int gcs_rtp_parse(const uint8_t *data, size_t len, const uint8_t **payload, size_t *payload_len);
+int gcs_rtp_build(uint8_t *out, size_t cap, size_t *out_len, uint8_t pt, uint16_t seq,
+                  uint32_t ts, uint32_t ssrc, int marker,
+                  const uint8_t *payload, size_t payload_len);
+/* InputProtocolMessage{input_message_series{gamepad_message_v2...}} -> out. 1 ok. */
+int gcs_input_proto_parse(const uint8_t *data, size_t len, GcsInputProto *out);
+/* InputProtocolMessage{4: ack_sequence_number} */
+int gcs_input_ack_encode(uint8_t *out, size_t cap, size_t *out_len, uint64_t seq);
 
 /* ------------------------------------------------------------------ */
 /* GamepadVibrationMessage_V2 (game link, WireHeader2 0x66)           */

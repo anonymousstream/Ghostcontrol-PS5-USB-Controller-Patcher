@@ -67,6 +67,28 @@ static int tl_ctx_new(const SSL_METHOD *meth, int dgram, SSL_CTX **out)
 
 int gcs_tl_ready(void) { return (g_tls_ctx != NULL && g_dtls_ctx != NULL) ? 1 : 0; }
 
+int gcs_tl_fingerprint(char *out, size_t cap)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int n = 0, i;
+    X509 *cert;
+    size_t pos;
+    if (out == NULL || g_dtls_ctx == NULL) return 0;
+    cert = SSL_CTX_get0_certificate(g_dtls_ctx);
+    if (cert == NULL || X509_digest(cert, EVP_sha256(), md, &n) != 1 || n == 0u) return 0;
+    if (cap < 8u + 3u * (size_t)n) return 0;
+    memcpy(out, "sha-256 ", 8u);
+    pos = 8u;
+    for (i = 0; i < n; i++) {
+        if (i) out[pos++] = ':';
+        out[pos++] = hex[md[i] >> 4];
+        out[pos++] = hex[md[i] & 15u];
+    }
+    out[pos] = '\0';
+    return 1;
+}
+
 int gcs_tl_init(void)
 {
     SSL_CTX *tls = NULL, *dtls = NULL;
@@ -229,7 +251,8 @@ int gcs_tl_read_app(int idx, uint8_t *out, size_t cap, size_t *out_len)
 {
     GcsTlLink *ln = gcs_tl_at(idx);
     int ret;
-    if (ln == NULL || out == NULL || out_len == NULL || cap == 0u) return 0;    if (ln->state != GCS_TL_ST_CONNECTED) return 0;
+    if (ln == NULL || out == NULL || out_len == NULL || cap == 0u) return 0;
+    if (ln->state != GCS_TL_ST_CONNECTED) return 0;
     if (cap > 0x7fffffffu) cap = 0x7fffffffu;
     if ((ret = SSL_read(ln->ssl, out, (int)cap)) <= 0) return tl_post(ln, ret);
     *out_len = (size_t)ret;

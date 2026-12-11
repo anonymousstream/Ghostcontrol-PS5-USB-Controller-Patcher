@@ -56,6 +56,40 @@ int gcs_stun_build_binding_request(uint32_t transaction_counter,
 int gcs_stun_parse_xor_mapped(const uint8_t *dgram, size_t len,
                               uint32_t *ip_be, uint16_t *port_host);
 
+/* ---- ICE short-term credentials (RFC 5245 7.1.2 / RFC 5389 15.4) ----------
+ * MESSAGE-INTEGRITY is HMAC-SHA1 keyed by the password of the agent that
+ * RECEIVES the request: the controller signs its checks with our password and
+ * verifies our responses with it too; our own checks are signed with the
+ * controller's password. Matches stadiacast/src/stadiacast/rtc/stun.py and
+ * endpoint.py (_send_check / _handle_stun). */
+#define GCS_STUN_ATTR_USERNAME          0x0006u
+#define GCS_STUN_ATTR_MESSAGE_INTEGRITY 0x0008u
+#define GCS_STUN_ATTR_PRIORITY          0x0024u
+#define GCS_STUN_ATTR_ICE_CONTROLLED    0x8029u
+#define GCS_STUN_ATTR_ICE_CONTROLLING   0x802Au
+#define GCS_STUN_AUTH_MAX_LEN           256u   /* largest message built below */
+
+/* A binding request for us: USERNAME must start with "<local_ufrag>:" and
+ * MESSAGE-INTEGRITY must verify with local_pwd. A FINGERPRINT, when present,
+ * must be right. 1 = accept, 0 = drop. */
+int gcs_stun_check_request(const uint8_t *dgram, size_t len,
+                           const char *local_ufrag, const char *local_pwd);
+
+/* Binding success response signed with key (our password), then FINGERPRINT.
+ * peer_ip_be / peer_port as in gcs_stun_build_binding_response. */
+int gcs_stun_build_binding_response_auth(const uint8_t *req, size_t req_len,
+                                         uint32_t peer_ip_be, uint16_t peer_port,
+                                         const char *key,
+                                         uint8_t *out, size_t cap, size_t *out_len);
+
+/* Our connectivity check as the CONTROLLED agent: USERNAME
+ * "<remote_ufrag>:<local_ufrag>", PRIORITY (host), ICE-CONTROLLED tiebreaker,
+ * MESSAGE-INTEGRITY keyed by remote_pwd, FINGERPRINT. */
+int gcs_stun_build_check(uint32_t transaction_counter,
+                         const char *remote_ufrag, const char *local_ufrag,
+                         const char *remote_pwd, uint64_t tiebreaker,
+                         uint8_t *out, size_t cap, size_t *out_len);
+
 #ifdef __cplusplus
 }
 #endif

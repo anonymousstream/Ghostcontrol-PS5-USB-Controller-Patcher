@@ -8,6 +8,7 @@
 #include "bt/pad.h"
 #include "gc_stadiacast_dtls.h"
 #include "gc_stadiacast_proto.h"   /* GcsInputReport / GcsRegisterRequest */
+#include "gc_stadiacast_sdp.h"     /* GcsSdpOffer */
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +41,14 @@ typedef enum {
     GCS_SC_RPC_READY, GCS_SC_STREAMING, GCS_SC_CLOSING, GCS_SC_FAILED
 } GcsScSlotState;
 
+/* The game session (protocol.md section 6), per slot. */
+typedef enum {
+    GCS_SC_GAME_NONE = 0,     /* no StartGame outstanding */
+    GCS_SC_GAME_STARTING,     /* StartGame sent, its reply held by the controller */
+    GCS_SC_GAME_ANSWERED,     /* the controller's InitializationRequest answered */
+    GCS_SC_GAME_UP            /* game-link DTLS connected */
+} GcsScGameState;
+
 typedef enum {
     GCS_SC_HCL_FREE = 0, GCS_SC_HCL_WAIT_HELLO, GCS_SC_HCL_HANDSHAKE,
     GCS_SC_HCL_READ_REQUEST, GCS_SC_HCL_WRITE_RESPONSE, GCS_SC_HCL_CLOSE
@@ -59,8 +68,41 @@ typedef struct {
     char  display_id[64];
     char  display_token[64];
 
+    /* WebRTC signaling for the display link (finding 1/2 of the PS5 plan):
+     * the controller's offer, our ICE credentials, and the GMsg that carries
+     * our answer until the controller acks its id. */
+    GcsSdpOffer offer;
+    char     ice_ufrag[16];           /* ours, sent in the answer */
+    char     ice_pwd[40];
+    uint64_t ice_tiebreaker;
+    int      ice_verified;            /* a check from the controller verified */
+    int64_t  gmsg_id;                 /* 0 = nothing queued */
+    int      gmsg_acked;
+
     uint32_t peer_ip_be;              /* network byte order, as sin_addr.s_addr */
     uint16_t peer_port;               /* host order */
+
+    /* The game session: StartGame on the display link, the controller's offer
+     * proxied back (ProxyRequest), our answer for the game socket, a second
+     * ICE/DTLS link there, focus_game, then input and rumble on that link. */
+    GcsScGameState game_state;
+    int      game_focus;              /* 1 = the controller reports on the game link */
+    unsigned game_starts;             /* StartGame attempts on this connection */
+    uint64_t game_next_start_ms;      /* no StartGame before this */
+    uint32_t start_ticket;            /* pending StartGame request, 0 = none */
+    uint32_t focus_ticket;            /* pending focus_game request, 0 = none */
+    unsigned focus_tries;
+    uint64_t focus_ms;                /* last focus_game sent */
+    char     game_key[24];            /* StartGame key, max 23 */
+    GcsSdpOffer game_offer;           /* the controller's game-session offer */
+    char     game_ice_ufrag[8];       /* ours, max 7 for the controller's decoder */
+    char     game_ice_pwd[32];        /* ours, max 31 */
+    int      game_ice_verified;
+    uint32_t game_peer_ip_be;         /* the game flow's own source address */
+    uint16_t game_peer_port;
+    int      game_rtp;                /* 0x66 on the game link as RTP (1) or bare (0): mirrored */
+    uint64_t game_rx_ms;              /* last game-link report, or when the focus came */
+    uint64_t ready_ms;                /* when the slot reached RPC_READY */
 
     pad_state  pad;                   /* last decoded input */
     pad_output out;                   /* rumble/led requested for this slot */
@@ -72,6 +114,7 @@ typedef struct {
     uint64_t last_input_ms;
     uint64_t last_rumble_ms;
     uint64_t last_state_req_ms;
+    uint64_t dtls_up_ms;              /* when the display link finished DTLS */
     uint64_t registered_ms;
     uint64_t rumble_left;             /* 0..65535 */
     uint64_t rumble_right;
@@ -154,6 +197,13 @@ int  gcs_sc_rpc_on_app(int slot, const uint8_t *payload, size_t len, uint64_t no
 void gcs_sc_rpc_tick(uint64_t now_ms);
 void gcs_sc_rpc_reset_slot(int slot);
 int  gcs_sc_rpc_send_display(int slot, uint32_t field, const uint8_t *body, size_t body_len);
+/* DTLS application data of the game link (WireHeader2 still attached). */
+int  gcs_sc_rpc_on_game_app(int slot, const uint8_t *payload, size_t len, uint64_t now_ms);
+/* The game link is gone (closed or failed): back to the display link's input. */
+void gcs_sc_rpc_game_ended(int slot, uint64_t now_ms);
+/* An InputProtocolMessage on the game link's 0x66, in the framing the
+ * controller uses there (RTP or bare). 1 if handed to DTLS. */
+int  gcs_sc_game_send_input_proto(int slot, const uint8_t *msg, size_t len);
 
 /* gc_stadiacast_link.c */
 int  gcs_sc_link_open_slot(int slot, uint32_t peer_ip_be, uint16_t peer_port);
@@ -164,6 +214,13 @@ int  gcs_sc_link_on_datagram(int slot, int is_game, const uint8_t *dgram, size_t
 int  gcs_sc_link_send_display(int slot, const uint8_t *data, size_t len);
 int  gcs_sc_link_send_game(int slot, const uint8_t *data, size_t len);
 int  gcs_sc_link_connected(int slot);
+int  gcs_sc_link_game_connected(int slot);
+/* A new game-session offer: drop any old game link, store the offer, make
+ * fresh game ICE credentials and forget the old game flow. 1 on success. */
+int  gcs_sc_link_game_begin(int slot, const GcsSdpOffer *offer);
+void gcs_sc_link_game_close(int slot);
+/* Fresh ICE ufrag/password/tiebreaker for a new offer. 1 on success. */
+int  gcs_sc_ice_new_credentials(GcsScSlot *sl);
 
 /* gc_stadiacast_rumble.c */
 void gcs_sc_rumble_tick(uint64_t now_ms);

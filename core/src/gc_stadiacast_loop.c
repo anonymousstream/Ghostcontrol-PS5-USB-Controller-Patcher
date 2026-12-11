@@ -109,9 +109,18 @@ static void s_udp_read(GcsScRuntime *rt, int slot, int is_game)
     while (got < 0 && errno == EINTR);
     if (got <= 0) return;                    /* EAGAIN/EWOULDBLOCK: normal */
     now = gcs_sc_now_ms();
-    if (rt->slots[slot].peer_ip_be == 0u)
+    if (is_game) {
+        /* The game session's flow: learned from its first datagram, kept
+         * apart from the display link's address. */
+        GcsScSlot *sl = &rt->slots[slot];
+        if (sl->game_offer.present && sl->game_peer_ip_be == 0u) {
+            sl->game_peer_ip_be = src.sin_addr.s_addr;
+            sl->game_peer_port = ntohs(src.sin_port);
+        }
+    } else if (rt->slots[slot].peer_ip_be == 0u) {
         (void)gcs_sc_link_open_slot(slot, src.sin_addr.s_addr,
                                     ntohs(src.sin_port));
+    }
     (void)gcs_sc_link_on_datagram(slot, is_game, buf, (size_t)got, now);
 }
 
@@ -211,6 +220,7 @@ static void s_start_abort(GcsScRuntime *rt)
     gcs_sc_sock_close(&rt->ntp_fd); gcs_sc_sock_close(&rt->wake_rd);
     gcs_sc_sock_close(&rt->wake_wr);
     gcs_sc_http_shutdown();
+    gcs_tl_shutdown();
 }
 
 int gcs_sc_loop_start(void)
@@ -246,6 +256,12 @@ int gcs_sc_loop_start(void)
         (void)snprintf(rt->lan_ip, sizeof rt->lan_ip, "0.0.0.0");
     if (!gcs_sc_http_init()) {
         gcs_sc_log("stadiacast: http init failed");
+        s_start_abort(rt);
+        return 0;
+    }
+    /* The DTLS server context: without it gcs_tl_open() refuses every link. */
+    if (gcs_tl_init() != 0) {
+        gcs_sc_log("stadiacast: dtls init failed");
         s_start_abort(rt);
         return 0;
     }
@@ -285,5 +301,6 @@ void gcs_sc_loop_stop(void)
     gcs_sc_sock_close(&rt->ntp_fd);
     gcs_sc_sock_close(&rt->wake_rd); gcs_sc_sock_close(&rt->wake_wr);
     gcs_sc_link_close_all();        /* the slot UDP pair belongs to the loop */
+    gcs_tl_shutdown();              /* after every link is closed */
     rt->running = 0;
 }

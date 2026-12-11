@@ -84,6 +84,7 @@ SOURCES := \
 	$(SRC)/gc_stadiacast.c \
 	$(SRC)/gc_stadiacast_certs.c \
 	$(SRC)/gc_stadiacast_proto.c \
+	$(SRC)/gc_stadiacast_sdp.c \
 	$(SRC)/gc_stadiacast_net.c \
 	$(SRC)/gc_stadiacast_stun.c \
 	$(SRC)/gc_stadiacast_dtls.c \

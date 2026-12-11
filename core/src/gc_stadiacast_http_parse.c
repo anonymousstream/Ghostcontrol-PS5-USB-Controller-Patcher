@@ -39,6 +39,7 @@ int gcs_sc_http_build_response(GcsScHttpConn *c, int st, const uint8_t *body, si
     if (st == 204 || st == 304 || body == NULL) n = 0u;
     if (st != 204 && st != 304) { /* 204/304 must not carry entity headers */
         if (strstr(c->path, "v1:") || !strcmp(c->path, "/gmsg")) ct = "application/x-protobuf";
+        else if (!strcmp(c->path, "/service/update2")) ct = "text/xml; charset=utf-8";
         r = snprintf(hdr, sizeof hdr, "Content-Type: %s\r\nContent-Length: %zu\r\n", ct, n);
         if (r < 0 || (size_t)r >= sizeof hdr) return 0;
         extra = hdr;

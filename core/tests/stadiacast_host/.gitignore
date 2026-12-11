@@ -1,0 +1,5 @@
+stadiacast_host
+stadiacast_host.exe
+net_renamed.o
+*.log
+sock_renamed.o

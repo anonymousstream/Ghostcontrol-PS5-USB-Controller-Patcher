@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* StadiaCast rumble: the console's requested pad_output (strong/weak) becomes a
- * GamepadVibrationMessage_V2 on the GAME link, nested five deep, wrapped in a
- * WireHeader2 record with id 0x0066 and handed to link.c for DTLS.
+ * GamepadVibrationMessage_V2 on the GAME link, nested five deep, sent on
+ * WireHeader2 id 0x0066 in the framing the controller uses there (RTP or the
+ * bare message, mirrored by rpc.c) and handed to link.c for DTLS.
  *
  * All pacing lives here, never in the slot:
  *   - a level change goes out at once,
@@ -26,12 +27,13 @@ static uint8_t  s_zeroed[GCS_SC_MAX_SLOTS];     /* watchdog zero already sent */
 static uint8_t  s_test_pending[GCS_SC_MAX_SLOTS];
 static uint64_t s_test_end[GCS_SC_MAX_SLOTS];
 
-/* A slot can only carry rumble once the RPC layer is up and a game link
- * exists; a slot on its way out is never fed again. */
+/* A slot can only carry rumble once the RPC layer is up and the game link's
+ * DTLS is connected; a slot on its way out is never fed again. */
 static int sc_rumble_sendable(const GcsScSlot *sl)
 {
     return sl->state >= GCS_SC_RPC_READY && sl->state < GCS_SC_CLOSING &&
-           sl->game_link >= 0;
+           sl->game_link >= 0 && sl->game_state == GCS_SC_GAME_UP &&
+           gcs_sc_link_game_connected(sl->slot);
 }
 
 void gcs_sc_rumble_test(int slot)
@@ -59,7 +61,6 @@ void gcs_sc_rumble_tick(uint64_t now_ms)
 {
     GcsScRuntime *rt = gcs_sc_rt();
     uint8_t payload[GCS_SC_VIB_MAX];
-    uint8_t frame[GCS_SC_FRAME_BUF_MAX];
     int i;
 
     if (rt == NULL) return;
@@ -68,7 +69,7 @@ void gcs_sc_rumble_tick(uint64_t now_ms)
         GcsScSlot *sl = &rt->slots[i];
         uint32_t left, right;
         uint64_t baseline, seq, ts_us;
-        size_t plen = 0, total;
+        size_t plen = 0;
         int force_zero = 0;
         int send = 0;
         int pulse = 0, pulse_end = 0;
@@ -111,6 +112,14 @@ void gcs_sc_rumble_tick(uint64_t now_ms)
             /* The console stopped updating its output: silence the motors
              * once, then stay quiet until a fresh update arrives. */
             if (s_zeroed[i]) continue;
+            /* Nothing was ever written on this game link: the motors are
+             * still, so there is nothing to silence. (A record now would also
+             * go out before the controller's first input has shown which
+             * 0x66 framing it uses.) */
+            if (s_last_send[i] == 0 && sl->rumble_left == 0u && sl->rumble_right == 0u) {
+                s_zeroed[i] = 1;
+                continue;
+            }
             left = 0;
             right = 0;
             force_zero = 1;      /* write both zero fields explicitly */
@@ -133,16 +142,13 @@ void gcs_sc_rumble_tick(uint64_t now_ms)
             gcs_sc_log("stadiacast slot %d: cannot encode vibration", i);
             continue;
         }
-        total = gcs_wire_pack(GCS_WIRE_ID_RTP, payload, plen,
-                              frame, sizeof frame);
-        if (total == 0) {
-            gcs_sc_log("stadiacast slot %d: cannot frame vibration", i);
-            continue;
-        }
         /* gamepad_id 0 is legal: the reference sends it when the controller
          * never reported one. A failed send keeps the old levels so the next
          * tick retries the very same record. */
-        if (!gcs_sc_link_send_game(i, frame, total)) continue;
+        if (!gcs_sc_game_send_input_proto(i, payload, plen)) continue;
+        if (left != (uint32_t)sl->rumble_left || right != (uint32_t)sl->rumble_right)
+            gcs_sc_log("stadiacast slot %d: rumble left=%u right=%u (series %llu)", i,
+                       (unsigned)left, (unsigned)right, (unsigned long long)seq);
 
         sl->rumble_left  = left;
         sl->rumble_right = right;

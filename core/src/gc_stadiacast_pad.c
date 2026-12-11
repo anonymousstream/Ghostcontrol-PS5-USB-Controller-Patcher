@@ -171,13 +171,23 @@ void gcs_sc_pad_tick(uint64_t now_ms)
             gcs_sc_lock();
             ok = vpad_add(i);
             gcs_sc_unlock();
-            if (ok) sl->vpad_added = 1;
+            if (ok) {
+                sl->vpad_added = 1;
+                gcs_sc_lock();
+                live = vpad_live(i);     /* a pad that is live now gets this tick's input */
+                gcs_sc_unlock();
+            }
         }
 
-        /* update: a live pad and input we have seen recently, nothing else. */
+        /* update: a live pad and input, nothing else. The controller reports
+         * input only when something changes (a held button or stick is silent),
+         * so the last state is held while the peer itself is alive: any
+         * traffic from it (its keepalive comes every 1.5 s) refreshes
+         * last_rx_ms, and the link watchdog ends a silent peer. */
         if (live && sl->input_fresh) {
-            if (now_ms >= sl->last_input_ms &&
-                (now_ms - sl->last_input_ms) <= GCS_SC_INPUT_STALE_MS) {
+            /* now_ms can be a few ms older than last_rx_ms (same loop pass). */
+            if (now_ms < sl->last_rx_ms ||
+                (now_ms - sl->last_rx_ms) <= GCS_SC_WATCHDOG_MS) {
                 gcs_sc_lock();
                 vpad_update(i, &sl->pad);
                 gcs_sc_unlock();

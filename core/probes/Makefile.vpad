@@ -1,0 +1,18 @@
+# Step 1 probe ELF. Build:  make -f Makefile.vpad PS5_PAYLOAD_SDK=/path/to/sdk
+# Deploy: python3 ../../tools/deploy-core.py --file gc-vpad-probe.elf
+ifndef PS5_PAYLOAD_SDK
+$(error PS5_PAYLOAD_SDK is undefined)
+endif
+include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+SRC := ../src
+PORTS ?= $(PS5_PAYLOAD_SDK)/target/user/homebrew
+ELF := gc-vpad-probe.elf
+CFLAGS := -std=c11 -D_DEFAULT_SOURCE= -Wall -Wextra -Wshadow -Werror -O2 -fPIC \
+	-fno-stack-protector -D__PROSPERO__ -I$(SRC) -I$(SRC)/bt -I$(PORTS)/include
+LDFLAGS := -L$(PS5_PAYLOAD_SDK)/target/lib -L$(PORTS)/lib \
+	-lScePad -lSceUserService -lSceNotification -lkernel -lkernel_sys -ldl -lpthread -lm
+all: $(ELF)
+$(ELF): gc_vpad_probe.c $(SRC)/bt/ps5_vpad.c $(SRC)/bt/log.c $(SRC)/bt/util.c
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
+clean:
+	rm -f $(ELF)

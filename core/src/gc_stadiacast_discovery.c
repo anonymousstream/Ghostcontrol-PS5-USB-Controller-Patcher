@@ -11,6 +11,7 @@
  * by its caller. */
 
 #include "gc_stadiacast_internal.h"
+#include <time.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -20,7 +21,60 @@
 #define GCS_SC_DEFAULT_POLL_MS 250u
 
 /* "<updatecheck status=\"noupdate\"/>" - 31 bytes, no XML declaration. */
-static const char k_noupdate[] = "<updatecheck status=\"noupdate\"/>";
+/* Omaha "no update" reply: a full <response> with one <app> per appid of the
+ * request (the controller's client does not accept a bare fragment and
+ * retries forever). Mirrors stadiacast's receiver._omaha(). */
+static int sc_omaha(const uint8_t *req, size_t req_len, char *out, size_t cap,
+                    size_t *out_len, int *status)
+{
+    size_t off = 0, pos = 0, found = 0;
+    time_t now = time(NULL);
+    long days = (long)(now / 86400) - 13514;   /* days since 2007-01-01 */
+    int w = snprintf(out, cap,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<response protocol=\"3.0\" server=\"stadiacast\">"
+        "<daystart elapsed_seconds=\"%ld\" elapsed_days=\"%ld\"/>",
+        (long)(now % 86400), days);
+    if (w < 0 || (size_t)w >= cap) return 0;
+    pos = (size_t)w;
+    while (found < 8u && req != NULL && off + 6u < req_len) {
+        const char *at = NULL;
+        size_t i;
+        for (i = off; i + 7u < req_len; i++)
+            if (memcmp(req + i, "appid=\"", 7) == 0) { at = (const char *)req + i + 7; off = i + 7; break; }
+        if (at == NULL) break;
+        {
+            char id[64];
+            size_t n = 0;
+            while (off + n < req_len && at[n] != '"' && n + 1u < sizeof id) {
+                char ch = at[n];
+                int ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+                         (ch >= 'A' && ch <= 'Z') || ch == '{' || ch == '}' || ch == '-' ||
+                         ch == '_' || ch == '.';
+                id[n++] = ok ? ch : '_';
+            }
+            id[n] = '\0';
+            w = snprintf(out + pos, cap - pos,
+                "<app appid=\"%s\" status=\"ok\"><updatecheck status=\"noupdate\"/>"
+                "<ping status=\"ok\"/></app>", id);
+            if (w < 0 || (size_t)w >= cap - pos) return 0;
+            pos += (size_t)w;
+            found++;
+        }
+    }
+    if (found == 0u) {
+        w = snprintf(out + pos, cap - pos,
+            "<app appid=\"{00000000-0000-0000-0000-000000000000}\" status=\"ok\">"
+            "<updatecheck status=\"noupdate\"/><ping status=\"ok\"/></app>");
+        if (w < 0 || (size_t)w >= cap - pos) return 0;
+        pos += (size_t)w;
+    }
+    w = snprintf(out + pos, cap - pos, "</response>");
+    if (w < 0 || (size_t)w >= cap - pos) return 0;
+    *out_len = pos + (size_t)w;
+    *status = 200;
+    return 1;
+}
 
 /* s_token_seq makes every generated token unique for the process lifetime;
  * s_token_calls is a salt bumped on every claim. */
@@ -96,6 +150,8 @@ static void sc_slot_begin(GcsScSlot *sl, int idx, uint64_t now_ms)
     sl->disp_link = -1;
     sl->game_link = -1;
     gcs_sc_input_neutral(sl);
+    gcs_sc_rpc_reset_slot(idx);
+    gcs_sc_rumble_reset_slot(idx);
 }
 
 int gcs_sc_slot_claim(const GcsRegisterRequest *req, uint32_t poll_ms)
@@ -169,6 +225,101 @@ int gcs_sc_slot_tick(uint64_t now_ms)
     return changed;
 }
 
+/* ---- WebRTC signaling over GMsg ------------------------------------------
+ *
+ * The controller is the offerer (DiscoverDisplayRequest field 4, or the
+ * resumed discovery inside RegisterControllerRequest). Each new offer gets
+ * fresh ICE credentials and a new GMsg id; /gmsg answers with the answer
+ * bundle until a poll acks that id (protocol.md section 3). */
+
+#define GCS_SC_BUILD_NUMBER "ghostcontrol-stadiacast"
+#define GCS_SC_ANSWER_MAX   1024u
+
+static int64_t s_gmsg_seq;
+
+static void sc_take_offer(GcsScSlot *sl, int idx, const uint8_t *bundle, size_t len)
+{
+    GcsSdpOffer offer;
+    if (bundle == NULL || len == 0u) return;
+    if (!gcs_sdp_parse_offer_bundle(bundle, len, &offer)) {
+        gcs_sc_log("stadiacast: slot %d: unreadable SDP offer bundle (%u bytes)",
+                   idx, (unsigned)len);
+        return;
+    }
+    /* The same offer re-sent (the controller retries DiscoverDisplay) keeps
+     * our credentials and the pending GMsg, so an answer already in flight
+     * stays valid. */
+    if (sl->offer.present && sl->ice_ufrag[0] != '\0' &&
+        strcmp(sl->offer.ice_ufrag, offer.ice_ufrag) == 0 &&
+        strcmp(sl->offer.ice_password, offer.ice_password) == 0)
+        return;
+    if (!gcs_sc_ice_new_credentials(sl)) {
+        gcs_sc_log("stadiacast: slot %d: no random bytes for ICE credentials", idx);
+        return;
+    }
+    sl->offer = offer;
+    sl->gmsg_id = ++s_gmsg_seq;
+    sl->gmsg_acked = 0;
+    gcs_sc_log("stadiacast: slot %d: offer from controller (ufrag=%s raw_dtls=%d); "
+               "answer queued as GMsg #%lld", idx, offer.ice_ufrag, offer.raw_dtls,
+               (long long)sl->gmsg_id);
+}
+
+/* The slot a DiscoverDisplay belongs to: its device_id when known, else the
+ * first live registration (a controller may discover without registering
+ * this boot), else a new claim. */
+static int sc_discover_slot(GcsScRuntime *rt, const char *device_id)
+{
+    int i;
+    if (device_id != NULL && device_id[0] != '\0')
+        for (i = 0; i < GCS_SC_MAX_SLOTS; i++)
+            if (rt->slots[i].state >= GCS_SC_REGISTERED &&
+                rt->slots[i].state < GCS_SC_CLOSING &&
+                sc_streq(rt->slots[i].device_id, device_id)) return i;
+    for (i = 0; i < GCS_SC_MAX_SLOTS; i++)
+        if (rt->slots[i].state >= GCS_SC_REGISTERED &&
+            rt->slots[i].state < GCS_SC_CLOSING) return i;
+    return -1;
+}
+
+/* /gmsg: 1 with the envelope in out, or 0 for "no message" (an empty 200). */
+static int sc_gmsg_answer(GcsScRuntime *rt, const uint8_t *body, size_t body_len,
+                          char *out, size_t cap, size_t *out_len)
+{
+    GcsGmsgPoll poll;
+    GcsScSlot *sl;
+    uint8_t bundle[GCS_SC_ANSWER_MAX];
+    char fingerprint[128];
+    size_t blen = 0;
+    int idx;
+
+    if (!gcs_gmsg_parse_poll(body, body_len, &poll)) return 0;
+    idx = gcs_sc_slot_by_token(poll.subscription);
+    if (idx < 0) return 0;
+    sl = &rt->slots[idx];
+    if (sl->gmsg_id == 0 || !sl->offer.present) return 0;
+    if (poll.has_last_id && poll.last_id == sl->gmsg_id && !sl->gmsg_acked) {
+        sl->gmsg_acked = 1;
+        gcs_sc_log("stadiacast: slot %d: GMsg #%lld acked by the controller",
+                   idx, (long long)sl->gmsg_id);
+    }
+    if (sl->gmsg_acked) return 0;
+    if (!gcs_tl_fingerprint(fingerprint, sizeof fingerprint)) {
+        gcs_sc_log("stadiacast: slot %d: no DTLS fingerprint, answer not sent", idx);
+        return 0;
+    }
+    if (!gcs_sdp_encode_answer_bundle(bundle, sizeof bundle, &blen, &sl->offer,
+                                      sl->ice_ufrag, sl->ice_pwd, fingerprint,
+                                      GCS_SC_BUILD_NUMBER, rt->lan_ip,
+                                      (uint16_t)(rt->cfg.udp_base_port + 2u * (unsigned)idx)))
+        return 0;
+    if (out == NULL ||
+        !gcs_gmsg_encode_command((uint8_t *)(void *)out, cap, out_len,
+                                 sl->gmsg_id, bundle, blen))
+        return 0;
+    return 1;
+}
+
 static int sc_empty(size_t *out_len, int *status, int code)
 {
     *out_len = 0;
@@ -205,7 +356,7 @@ int gcs_sc_route(const char *method, const char *path,
     GcsScSlot *sl;
     char p[GCS_SC_ROUTE_PATH_MAX];
     size_t n = 0, wrote = 0;
-    int i, idx;
+    int idx;
 
     if (method == NULL || path == NULL || out_len == NULL || status == NULL)
         return 0;
@@ -235,16 +386,20 @@ int gcs_sc_route(const char *method, const char *path,
     if (!is_tls) return 0;
 
     if (sc_streq(p, "/service/update2"))
-        return sc_body(k_noupdate, sizeof k_noupdate - 1u,
-                       out, cap, out_len, status, 200);
+        return sc_omaha(body, body_len, out, cap, out_len, status);
     if (sc_streq(p, "/log/batch"))                  /* clearcut telemetry */
         return sc_empty(out_len, status, 200);
     if (sc_streq(p, "/v1:ResolveDiscovery"))
         return sc_empty(out_len, status, 200);
-    if (sc_streq(p, "/gmsg"))
-        return sc_empty(out_len, status, 200);      /* no long-poll here */
-
     rt = gcs_sc_rt();
+
+    if (sc_streq(p, "/gmsg")) {                     /* no long-poll here */
+        if (rt != NULL && sc_gmsg_answer(rt, body, body_len, out, cap, out_len)) {
+            *status = 200;
+            return 1;
+        }
+        return sc_empty(out_len, status, 200);
+    }
 
     if (sc_streq(p, "/v1:FirmwareVersionCheck")) {
         if (out == NULL || cap == 0) return sc_empty(out_len, status, 500);
@@ -261,6 +416,8 @@ int gcs_sc_route(const char *method, const char *path,
         idx = gcs_sc_slot_claim(&req, GCS_SC_DEFAULT_POLL_MS);
         if (idx < 0) return sc_empty(out_len, status, 500);
         sl = &rt->slots[idx];
+        /* The autolinking boot resumes a discovery that already carries the offer. */
+        if (req.has_sdp_bundle) sc_take_offer(sl, idx, req.sdp_bundle, req.sdp_bundle_len);
         /* claim() always fills display_id and display_token, which keeps the
          * display oneof present whenever the controller asked for discovery;
          * an empty token here would power the pad off. */
@@ -276,14 +433,20 @@ int gcs_sc_route(const char *method, const char *path,
     }
 
     if (sc_streq(p, "/v1:DiscoverDisplay")) {
+        GcsDiscoverRequest dreq;
         if (rt == NULL) return sc_empty(out_len, status, 500);
-        idx = -1;
-        for (i = 0; i < GCS_SC_MAX_SLOTS; i++)
-            if (rt->slots[i].state >= GCS_SC_REGISTERED &&
-                rt->slots[i].state < GCS_SC_CLOSING) { idx = i; break; }
-        if (idx < 0) idx = gcs_sc_slot_claim(NULL, GCS_SC_DEFAULT_POLL_MS);
+        if (!gcs_disc_parse_discover(body, body_len, &dreq))
+            return sc_empty(out_len, status, 400);
+        idx = sc_discover_slot(rt, dreq.device_id);
+        if (idx < 0) {
+            GcsRegisterRequest synth;
+            memset(&synth, 0, sizeof synth);
+            sc_copy_id(synth.device_id, sizeof synth.device_id, dreq.device_id);
+            idx = gcs_sc_slot_claim(&synth, GCS_SC_DEFAULT_POLL_MS);
+        }
         if (idx < 0) return sc_empty(out_len, status, 500);
         sl = &rt->slots[idx];
+        sc_take_offer(sl, idx, dreq.sdp_bundle, dreq.sdp_bundle_len);
         if (sl->display_id[0] == '\0') sc_set_display_id(rt, sl);
         if (sl->display_token[0] == '\0') {
             s_token_calls++;

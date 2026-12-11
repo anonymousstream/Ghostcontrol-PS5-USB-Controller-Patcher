@@ -70,7 +70,7 @@ SRC += $(S)/gc_service_capture.c
 SRC += $(S)/gc_runtime_commands.c
 # StadiaCast receiver = native-only; host builds compile it out (see 5c).
 SRC += $(S)/gc_stadiacast.c $(S)/gc_stadiacast_certs.c \
-	$(S)/gc_stadiacast_proto.c $(S)/gc_stadiacast_net.c \
+	$(S)/gc_stadiacast_proto.c $(S)/gc_stadiacast_sdp.c $(S)/gc_stadiacast_net.c \
 	$(S)/gc_stadiacast_stun.c $(S)/gc_stadiacast_dtls.c \
 	$(S)/gc_stadiacast_sock.c $(S)/gc_stadiacast_pad.c \
 	$(S)/gc_stadiacast_rpc.c $(S)/gc_stadiacast_link.c \
