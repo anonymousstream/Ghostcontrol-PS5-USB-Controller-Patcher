@@ -34,6 +34,28 @@ timeout "$secs" "$PY" "$fake" --host 127.0.0.1 --https-port 8443 --game 8 --game
 echo "fake controller (game, raw framing) exit: $?"
 kill $rx 2>/dev/null; wait $rx 2>/dev/null
 
+# Firmware-like client: one reused connection per host, offer inside RegisterController.
+$exe 8080 8443 8123 30000 >receiver-autolink.log 2>&1 &
+rx=$!
+sleep 1
+timeout "$secs" "$PY" "$here/firmware_like.py" --host 127.0.0.1 --https-port 8443 >fake-autolink.log 2>&1
+echo "firmware-like autolink exit: $?"
+kill $rx 2>/dev/null; wait $rx 2>/dev/null
+
+$exe 8080 8443 8123 30000 >receiver-prov.log 2>&1 &
+rx=$!
+sleep 1
+timeout "$secs" "$PY" "$here/firmware_like.py" --host 127.0.0.1 --https-port 8443 --flow provisioning >fake-prov.log 2>&1
+echo "firmware-like provisioning exit: $?"
+kill $rx 2>/dev/null; wait $rx 2>/dev/null
+
+$exe 8080 8443 8123 30000 >receiver-probe.log 2>&1 &
+rx=$!
+sleep 1
+timeout "$secs" "$PY" "$here/tls_probe.py" 8443 >probe.log 2>&1
+echo "tls probe exit: $?"
+kill $rx 2>/dev/null; wait $rx 2>/dev/null
+
 echo "===== how far the handshake got ====="
 chk(){ if grep -qE "$2" "$3"; then echo "  [x] $1"; else echo "  [ ] $1"; fi; }
 chk "boot requests answered (generate_204 ... RegisterController)" "register_controller" fake.log
@@ -64,6 +86,13 @@ chk "raw: game-link input acked"                                  "game input se
 chk "raw: receiver mirrored the bare framing"                     "framing is bare" receiver-raw.log
 chk "raw: rumble reached the motors"                              "motors left=[1-9]" fake-raw.log
 chk "raw: no 0x66 framing errors at the controller"               "done: .* 0 framing errors" fake-raw.log
+echo "===== firmware-like client (runs 4-6) ====="
+chk "autolink: RegisterController carried the offer"   "offer from controller" receiver-autolink.log
+chk "autolink: second request on a reused connection"  "reused=[1-9]" fake-autolink.log
+chk "autolink: reached READY and input acked"          "AUTOLINK OK" fake-autolink.log
+chk "autolink: replies carry a correct Date"           "DATE OK" fake-autolink.log
+chk "provisioning: 2nd registration without display"   "SECOND REGISTRATION display=False" fake-prov.log
+chk "probe: all HTTPS cases incl. keep-alive"          "^\[PASS\] F" probe.log
 echo "----- last lines: fake.log -----";          tail -n 4 fake.log
 echo "----- last lines: fake-game.log -----";     tail -n 12 fake-game.log
 echo "----- receiver-game.log (stadiacast lines) -----"; grep -E "slot 0|vpad|harness" receiver-game.log | tail -n 30

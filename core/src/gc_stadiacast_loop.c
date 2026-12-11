@@ -59,7 +59,7 @@ static int s_build(GcsScRuntime *rt, struct pollfd *pfd, ScEntry *ent)
     for (c = 0; c < GCS_SC_HTTP_MAX_CONNS; ++c) {
         /* http.c keeps a conn alive by state, never by in_use. */
         if (rt->conns[c].state == GCS_SC_HCL_FREE) continue;
-        s_push(pfd, ent, &n, rt->conns[c].fd, POLLIN | POLLOUT, SC_K_CONN, c);
+        s_push(pfd, ent, &n, rt->conns[c].fd, gcs_sc_http_poll_events(c), SC_K_CONN, c);
     }
     return n;
 }
@@ -92,6 +92,14 @@ static void s_auto_open(GcsScRuntime *rt)
             rt->slots[i].state < GCS_SC_CLOSING && rt->udp_disp[i] < 0)
             (void)gcs_sc_link_open_slot(i, 0u, 0u);
 }
+static void s_log_first_dgram(int slot, const char *what, uint32_t ip_be, unsigned port)
+{
+    const uint8_t *b = (const uint8_t *)&ip_be;   /* network order in memory */
+    gcs_sc_log("stadiacast: slot %d: first %s datagram from %u.%u.%u.%u:%u",
+               slot, what, (unsigned)b[0], (unsigned)b[1], (unsigned)b[2],
+               (unsigned)b[3], port);
+}
+
 /* recvfrom, publish the peer if unknown, then feed the link layer. */
 static void s_udp_read(GcsScRuntime *rt, int slot, int is_game)
 {
@@ -116,8 +124,10 @@ static void s_udp_read(GcsScRuntime *rt, int slot, int is_game)
         if (sl->game_offer.present && sl->game_peer_ip_be == 0u) {
             sl->game_peer_ip_be = src.sin_addr.s_addr;
             sl->game_peer_port = ntohs(src.sin_port);
+            s_log_first_dgram(slot, "game", src.sin_addr.s_addr, ntohs(src.sin_port));
         }
     } else if (rt->slots[slot].peer_ip_be == 0u) {
+        s_log_first_dgram(slot, "display", src.sin_addr.s_addr, ntohs(src.sin_port));
         (void)gcs_sc_link_open_slot(slot, src.sin_addr.s_addr,
                                     ntohs(src.sin_port));
     }
@@ -133,7 +143,7 @@ static void s_ntp_reply(void)
     socklen_t flen = (socklen_t)sizeof from;
     ssize_t got, sent;
     time_t secs;
-    uint32_t stamp;
+    uint32_t stamp, ref, vn;
 
     if (rt == NULL || rt->ntp_fd < 0) return;
     memset(&from, 0, sizeof from);
@@ -142,13 +152,20 @@ static void s_ntp_reply(void)
                        (struct sockaddr *)&from, &flen);
     while (got < 0 && errno == EINTR);
     if (got < (ssize_t)SC_NTP_LEN) return;   /* short: discard */
+    if ((req[0] & 7u) != 3u) return;          /* only mode 3 (client) is answered */
+    vn = (req[0] >> 3) & 7u;
+    if (vn == 0u) vn = 4u;
     secs = time(NULL);
     stamp = (secs > (time_t)0) ? (uint32_t)secs + SC_NTP_EPOCH : 0u;
     memset(rep, 0, sizeof rep);
-    rep[0] = 0x24;                            /* LI=0, VN=4, Mode=4 server */
+    rep[0] = (uint8_t)((vn << 3) | 4u);       /* LI=0, VN echoed, Mode=4 server */
     rep[1] = 1;                               /* stratum */
-    rep[2] = 6;                               /* poll */
+    rep[2] = req[2];                          /* poll echoed */
     rep[3] = 0xEC;                            /* precision -20 */
+    memcpy(rep + 12, "LOCL", 4);              /* reference id */
+    ref = stamp - 1u;                         /* reference timestamp = now - 1 s */
+    rep[16] = (uint8_t)(ref >> 24); rep[17] = (uint8_t)(ref >> 16);
+    rep[18] = (uint8_t)(ref >> 8);  rep[19] = (uint8_t)ref;
     memcpy(rep + 24, req + 40, 8);            /* originate := client transmit */
     rep[32] = (uint8_t)(stamp >> 24); rep[33] = (uint8_t)(stamp >> 16);
     rep[34] = (uint8_t)(stamp >> 8);  rep[35] = (uint8_t)stamp;
@@ -161,6 +178,24 @@ static void s_ntp_reply(void)
         s_ntp_logged = 1;
         gcs_sc_log("stadiacast: ntp sendto failed: errno=%d (%s)",
                    errno, strerror(errno));
+    }
+    if (sent >= 0 && from.sin_family == AF_INET) {
+        /* Log the first request of each new source IP, then every 20th. */
+        static uint32_t seen_ip[8];
+        static unsigned seen_n, answered;
+        unsigned k;
+        int is_new = 1;
+        answered++;
+        for (k = 0; k < seen_n; k++)
+            if (seen_ip[k] == from.sin_addr.s_addr) { is_new = 0; break; }
+        if (is_new && seen_n < 8u) seen_ip[seen_n++] = from.sin_addr.s_addr;
+        if (is_new || (answered % 20u) == 0u) {
+            char ipbuf[INET_ADDRSTRLEN];
+            if (inet_ntop(AF_INET, &from.sin_addr, ipbuf, sizeof ipbuf) == NULL)
+                ipbuf[0] = '\0';
+            gcs_sc_log("stadiacast: sntp request from %s (vn=%u), %u answered",
+                       ipbuf, (unsigned)vn, answered);
+        }
     }
 }
 

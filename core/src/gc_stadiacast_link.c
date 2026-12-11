@@ -130,7 +130,13 @@ static void sc_stun_tick(GcsScRuntime *rt, int slot, uint64_t now)
     uint8_t req[SC_STUN_BUF];
     size_t req_len = 0;
     uint64_t interval;
-    if (sl->peer_ip_be == 0u) return;
+    uint32_t dip = sl->peer_ip_be;
+    uint16_t dport = sl->peer_port;
+    if (dip == 0u) {            /* peer not seen yet: check the offered candidate */
+        dip = sl->cand_ip_be;
+        dport = sl->cand_port;
+        if (dip == 0u || dport == 0u) return;
+    }
     interval = gcs_sc_link_connected(slot) ? (uint64_t)GCS_SC_STUN_SLOW_MS
                                            : (uint64_t)GCS_SC_STUN_FAST_MS;
     if (s_stun_ms[slot] != 0u && now < s_stun_ms[slot] + interval) return;
@@ -148,11 +154,9 @@ static void sc_stun_tick(GcsScRuntime *rt, int slot, uint64_t now)
         if (gcs_stun_build_check(s_stun_counter++, sl->offer.ice_ufrag, sl->ice_ufrag,
                                  sl->offer.ice_password, sl->ice_tiebreaker,
                                  req, sizeof req, &req_len))
-            (void)sc_send_to(rt->udp_disp[slot], sl->peer_ip_be, sl->peer_port,
-                             req, req_len);
+            (void)sc_send_to(rt->udp_disp[slot], dip, dport, req, req_len);
     } else if (gcs_stun_build_binding_request(s_stun_counter++, req, sizeof req, &req_len)) {
-        (void)sc_send_to(rt->udp_disp[slot], sl->peer_ip_be, sl->peer_port,
-                         req, req_len);
+        (void)sc_send_to(rt->udp_disp[slot], dip, dport, req, req_len);
     }
     s_stun_ms[slot] = now;
 }

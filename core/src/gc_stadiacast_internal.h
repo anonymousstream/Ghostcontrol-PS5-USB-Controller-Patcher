@@ -31,7 +31,7 @@ extern "C" {
 #define GCS_SC_REGISTER_IDLE_MS   30000u
 #define GCS_SC_HTTP_IDLE_MS       30000u
 #define GCS_SC_HTTP_MAX_CONNS     8
-#define GCS_SC_HTTP_REQUEST_MAX   4096u
+#define GCS_SC_HTTP_REQUEST_MAX   16384u
 #define GCS_SC_HTTP_RESPONSE_MAX  8192u
 #define GCS_SC_APP_BUF_MAX        4096u
 #define GCS_SC_FRAME_BUF_MAX      8192u
@@ -81,6 +81,8 @@ typedef struct {
 
     uint32_t peer_ip_be;              /* network byte order, as sin_addr.s_addr */
     uint16_t peer_port;               /* host order */
+    uint32_t cand_ip_be;              /* the offer's own candidate (network order), 0 = none */
+    uint16_t cand_port;               /* host order */
 
     /* The game session: StartGame on the display link, the controller's offer
      * proxied back (ProxyRequest), our answer for the game socket, a second
@@ -141,6 +143,13 @@ typedef struct {
     char path[128];
     size_t req_len;
     size_t req_used;
+    size_t req_consumed;     /* bytes of the current request (head + body) */
+    int keep_alive;
+    int expect_continue;
+    int continue_sent;
+    unsigned requests;       /* served on this connection */
+    unsigned empty_polls;    /* empty GMsg replies on this connection */
+    int idx;                 /* index in conns, for log lines */
     size_t resp_len;
     size_t resp_used;
     uint8_t req[GCS_SC_HTTP_REQUEST_MAX];
@@ -241,6 +250,7 @@ size_t gcs_sc_http_find(const uint8_t *b, size_t n, const char *s, size_t ln);
 int    gcs_sc_http_ci_eq(const uint8_t *a, const char *s, size_t n);
 int    gcs_sc_http_build_response(GcsScHttpConn *c, int st, const uint8_t *body, size_t n);
 int    gcs_sc_http_parse_request(GcsScHttpConn *c, const uint8_t **body, size_t *blen);
+short  gcs_sc_http_poll_events(int conn_index);
 
 /* gc_stadiacast_http.c */
 int  gcs_sc_http_init(void);

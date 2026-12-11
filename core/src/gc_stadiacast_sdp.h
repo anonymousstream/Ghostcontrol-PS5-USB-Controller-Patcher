@@ -41,6 +41,8 @@ typedef struct {
     size_t   video_format_len;
     uint8_t  audio_format[GCS_SDP_FMT_MAX];   /* the first one */
     size_t   audio_format_len;
+    char     cand_ip[40];                     /* first IPv4 candidate the controller offered */
+    uint16_t cand_port;
 } GcsSdpOffer;
 
 /* Parse a serialized WebRtcSdpAndIceCandidates whose sdp is an SDP_OFFER.

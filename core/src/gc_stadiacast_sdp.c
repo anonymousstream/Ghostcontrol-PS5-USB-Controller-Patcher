@@ -106,7 +106,40 @@ int gcs_sdp_parse_offer_bundle(const uint8_t *data, size_t len, GcsSdpOffer *out
             }
             if (!s.ok || type != SDP_TYPE_OFFER || ob == NULL) return 0;
             if (!sdp_parse_offer(ob, on, out)) return 0;
-        } else if (!gcs_pbr_skip(&r, w)) return 0;    /* the controller's own candidates */
+        } else if (f == 2 && w == 2) {          /* ice_candidate: WebRtcSdp */
+            GcsPbReader s;
+            if (!gcs_pbr_bytes(&r, &b, &bn)) return 0;
+            gcs_pbr_init(&s, b, bn);
+            while (s.ok && s.p < s.end) {
+                uint32_t sf, sw; const uint8_t *cb; size_t cn;
+                if (!gcs_pbr_tag(&s, &sf, &sw)) return 0;
+                if (sf == 5 && sw == 2) {       /* RtcIceCandidate */
+                    GcsPbReader c;
+                    char ip[40]; uint64_t port = 0;
+                    int have_ip = 0;
+                    if (!gcs_pbr_bytes(&s, &cb, &cn)) return 0;
+                    ip[0] = '\0';
+                    gcs_pbr_init(&c, cb, cn);
+                    while (c.ok && c.p < c.end) {
+                        uint32_t cf, cw; const uint8_t *vb; size_t vn; uint64_t v;
+                        if (!gcs_pbr_tag(&c, &cf, &cw)) return 0;
+                        if (cf == 5 && cw == 2) {
+                            if (!gcs_pbr_bytes(&c, &vb, &vn)) return 0;
+                            sdp_copy_str(ip, sizeof ip, vb, vn);
+                            have_ip = 1;
+                        } else if (cf == 6 && cw == 0) {
+                            if (!gcs_pbr_varint(&c, &v)) return 0;
+                            port = v;
+                        } else if (!gcs_pbr_skip(&c, cw)) return 0;
+                    }
+                    if (out->cand_port == 0u && have_ip && ip[0] != '\0' &&
+                        strchr(ip, ':') == NULL && port > 0u && port <= 65535u) {
+                        memcpy(out->cand_ip, ip, sizeof out->cand_ip);
+                        out->cand_port = (uint16_t)port;
+                    }
+                } else if (!gcs_pbr_skip(&s, sw)) return 0;
+            }
+        } else if (!gcs_pbr_skip(&r, w)) return 0;
     }
     if (!r.ok || out->ice_ufrag[0] == '\0' || out->ice_password[0] == '\0') return 0;
     out->present = 1;

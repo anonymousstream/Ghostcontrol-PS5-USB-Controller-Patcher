@@ -174,6 +174,21 @@ static void client_query(uint8_t *req, ssize_t len, const struct sockaddr_in *cl
         return;
     }
     qtype = rd16(req + query_len - 4u); qclass = rd16(req + query_len - 2u);
+    {   /* log each (name, qtype) once; stop when the table is full */
+        static struct { char name[64]; uint16_t type; } seen[64];
+        static unsigned seen_n;
+        unsigned k; int found = 0;
+        for (k = 0u; k < seen_n; k++)
+            if (seen[k].type == qtype && strncmp(seen[k].name, qname, sizeof seen[k].name - 1u) == 0) { found = 1; break; }
+        if (!found && seen_n < 64u) {
+            char ipbuf[INET_ADDRSTRLEN];
+            (void)snprintf(seen[seen_n].name, sizeof seen[seen_n].name, "%s", qname);
+            seen[seen_n].type = qtype; seen_n++;
+            if (inet_ntop(AF_INET, &client->sin_addr, ipbuf, sizeof ipbuf) == NULL) ipbuf[0] = '\0';
+            gc_dns_log("%s type %u from %s -> %s", qname, (unsigned)qtype, ipbuf,
+                       sinkholed(qname) ? "sink" : "upstream");
+        }
+    }
     if (sinkholed(qname)) {
         if (qtype == 1u && qclass == 1u) reply_a(req, query_len, client, client_len);
         else reply_empty(req, query_len, client, client_len);

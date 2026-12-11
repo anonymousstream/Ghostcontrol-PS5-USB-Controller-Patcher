@@ -13,12 +13,14 @@
 #include "gc_stadiacast_internal.h"
 #include <time.h>
 
+#include <sys/socket.h>
+#include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
 
 /* Longer paths are never one of ours (the HTTP layer caps paths at 128). */
 #define GCS_SC_ROUTE_PATH_MAX 192u
-#define GCS_SC_DEFAULT_POLL_MS 250u
+#define GCS_SC_DEFAULT_POLL_MS 1000u
 
 /* "<updatecheck status=\"noupdate\"/>" - 31 bytes, no XML declaration. */
 /* Omaha "no update" reply: a full <response> with one <app> per appid of the
@@ -154,27 +156,18 @@ static void sc_slot_begin(GcsScSlot *sl, int idx, uint64_t now_ms)
     gcs_sc_rumble_reset_slot(idx);
 }
 
-int gcs_sc_slot_claim(const GcsRegisterRequest *req, uint32_t poll_ms)
+/* Begin a registration in the given slot index (free, evicted or re-begun). */
+static int sc_claim_at(GcsScRuntime *rt, int idx, const GcsRegisterRequest *req,
+                       uint32_t poll_ms, uint64_t now_ms)
 {
-    GcsScRuntime *rt = gcs_sc_rt();
     GcsScSlot *sl;
     uint32_t interval;
-    uint64_t now_ms;
     const char *dev;
-    int i, idx = -1;
-
-    if (rt == NULL) return -1;
 
     /* poll_ms is only a hint (some clients insist on non-zero); the route
-     * always echoes 250 and the slot stores nothing from it. */
+     * always echoes the default and the slot stores nothing from it. */
     interval = (poll_ms == 0u) ? GCS_SC_DEFAULT_POLL_MS : poll_ms;
-    now_ms = gcs_sc_now_ms();
     s_token_calls++;
-
-    for (i = 0; i < GCS_SC_MAX_SLOTS; i++)
-        if (rt->slots[i].state == GCS_SC_FREE) { idx = i; break; }
-    if (idx < 0) idx = sc_evict_oldest(rt, now_ms);
-    if (idx < 0) return -1;
 
     sl = &rt->slots[idx];
     dev = (req != NULL && req->device_id[0] != '\0') ? req->device_id : "";
@@ -187,6 +180,22 @@ int gcs_sc_slot_claim(const GcsRegisterRequest *req, uint32_t poll_ms)
     gcs_sc_log("stadiacast: slot %d registered device='%s' poll=%ums",
                idx, sl->device_id, (unsigned)interval);
     return idx;
+}
+
+int gcs_sc_slot_claim(const GcsRegisterRequest *req, uint32_t poll_ms)
+{
+    GcsScRuntime *rt = gcs_sc_rt();
+    uint64_t now_ms;
+    int i, idx = -1;
+
+    if (rt == NULL) return -1;
+    now_ms = gcs_sc_now_ms();
+
+    for (i = 0; i < GCS_SC_MAX_SLOTS; i++)
+        if (rt->slots[i].state == GCS_SC_FREE) { idx = i; break; }
+    if (idx < 0) idx = sc_evict_oldest(rt, now_ms);
+    if (idx < 0) return -1;
+    return sc_claim_at(rt, idx, req, poll_ms, now_ms);
 }
 
 int gcs_sc_slot_by_token(const char *token)
@@ -258,6 +267,17 @@ static void sc_take_offer(GcsScSlot *sl, int idx, const uint8_t *bundle, size_t 
         return;
     }
     sl->offer = offer;
+    sl->cand_ip_be = 0u;
+    sl->cand_port = 0u;
+    if (offer.cand_port != 0u && offer.cand_ip[0] != '\0') {
+        struct in_addr ia;
+        if (inet_pton(AF_INET, offer.cand_ip, &ia) == 1) {
+            sl->cand_ip_be = ia.s_addr;
+            sl->cand_port = offer.cand_port;
+            gcs_sc_log("stadiacast: slot %d: offer candidate %s:%u", idx, offer.cand_ip,
+                       (unsigned)offer.cand_port);
+        }
+    }
     sl->gmsg_id = ++s_gmsg_seq;
     sl->gmsg_acked = 0;
     gcs_sc_log("stadiacast: slot %d: offer from controller (ufrag=%s raw_dtls=%d); "
@@ -410,24 +430,45 @@ int gcs_sc_route(const char *method, const char *path,
 
     if (sc_streq(p, "/v1:RegisterController")) {
         GcsRegisterRequest req;
+        int existing = -1, k;
         if (rt == NULL) return sc_empty(out_len, status, 500);
         if (!gcs_disc_parse_register(body, body_len, &req))
             return sc_empty(out_len, status, 400);
-        idx = gcs_sc_slot_claim(&req, GCS_SC_DEFAULT_POLL_MS);
+        gcs_sc_log("stadiacast: RegisterController device='%s' discovery=%d offer=%uB",
+                   req.device_id, req.has_discovery,
+                   (unsigned)(req.has_sdp_bundle ? req.sdp_bundle_len : 0u));
+        if (req.device_id[0] != '\0')
+            for (k = 0; k < GCS_SC_MAX_SLOTS; k++)
+                if (rt->slots[k].state >= GCS_SC_REGISTERED &&
+                    rt->slots[k].state < GCS_SC_CLOSING &&
+                    sc_streq(rt->slots[k].device_id, req.device_id)) { existing = k; break; }
+        if (existing >= 0 && !req.has_discovery) {
+            idx = existing;                 /* leave the session untouched */
+        } else if (existing >= 0 && rt->slots[existing].state == GCS_SC_REGISTERED) {
+            idx = sc_claim_at(rt, existing, &req, GCS_SC_DEFAULT_POLL_MS, gcs_sc_now_ms());
+        } else {
+            if (existing >= 0) {            /* linked slot: the controller rebooted */
+                rt->slots[existing].state = GCS_SC_CLOSING;
+                rt->slots[existing].want_remove = 1;
+                gcs_sc_log("stadiacast: slot %d: re-registered after link; closing old slot",
+                           existing);
+            }
+            idx = gcs_sc_slot_claim(&req, GCS_SC_DEFAULT_POLL_MS);
+        }
         if (idx < 0) return sc_empty(out_len, status, 500);
         sl = &rt->slots[idx];
         /* The autolinking boot resumes a discovery that already carries the offer. */
-        if (req.has_sdp_bundle) sc_take_offer(sl, idx, req.sdp_bundle, req.sdp_bundle_len);
-        /* claim() always fills display_id and display_token, which keeps the
-         * display oneof present whenever the controller asked for discovery;
-         * an empty token here would power the pad off. */
+        if (req.has_discovery && req.has_sdp_bundle)
+            sc_take_offer(sl, idx, req.sdp_bundle, req.sdp_bundle_len);
+        /* The display oneof is sent only when the controller asked for
+         * discovery; without it the controller would go back to setup mode. */
         if (out == NULL || cap == 0) return sc_empty(out_len, status, 500);
         if (!gcs_disc_encode_register_response((uint8_t *)(void *)out, cap, &wrote,
                                                sl->registration_id,
                                                GCS_SC_DEFAULT_POLL_MS,
                                                sl->display_token,
-                                               sl->display_id,
-                                               sl->display_token))
+                                               req.has_discovery ? sl->display_id : NULL,
+                                               req.has_discovery ? sl->display_token : NULL))
             return sc_empty(out_len, status, 500);
         return sc_encoded(wrote, cap, out_len, status);
     }
